@@ -28,13 +28,15 @@ jobs:
         uses: actions/cache@v4
         with:
           path: local-repo/com/k2fsa/sherpa-onnx/2.0.4/sherpa-onnx-2.0.4.aar
-          key: sherpa-onnx-static-2.0.4-v2
+          key: sherpa-onnx-static-2.0.4-v3
 
       - name: Download official sherpa-onnx v2.0.4 static-link AAR
         if: steps.cache-sherpa.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p local-repo/com/k2fsa/sherpa-onnx/2.0.4
-          curl -fSL --retry 3 "https://github.com/k2fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-static-link-onnxruntime-2.0.4.aar" -o local-repo/com/k2fsa/sherpa-onnx/2.0.4/sherpa-onnx-2.0.4.aar
+          gh release download v2.0.4 -R k2-fsa/sherpa-onnx -p "sherpa-onnx-static-link-onnxruntime-2.0.4.aar" -O local-repo/com/k2fsa/sherpa-onnx/2.0.4/sherpa-onnx-2.0.4.aar
           ls -lh local-repo/com/k2fsa/sherpa-onnx/2.0.4/sherpa-onnx-2.0.4.aar
 
       - name: Run Unit Tests across all modules
