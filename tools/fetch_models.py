@@ -318,7 +318,7 @@ def export_marian_pair_onnx_int8(
         try:
             print(f"[MT] Loading HuggingFace model {repo} ...")
             tokenizer = MarianTokenizer.from_pretrained(repo)
-            model = MarianMTModel.from_pretrained(repo)
+            model = MarianMTModel.from_pretrained(repo).float()
             model.eval()
             chosen_repo = repo
             break
