@@ -28,41 +28,24 @@ jobs:
         uses: actions/cache@v4
         with:
           path: local-repo/com/k2fsa/sherpa-onnx/2.0.4/sherpa-onnx-2.0.4.aar
-          key: sherpa-onnx-static-2.0.4
+          key: sherpa-onnx-static-2.0.4-v2
 
       - name: Download official sherpa-onnx v2.0.4 static-link AAR
         if: steps.cache-sherpa.outputs.cache-hit != 'true'
         run: |
           mkdir -p local-repo/com/k2fsa/sherpa-onnx/2.0.4
-          curl -fL --retry 3 \
-            "https://github.com/k2fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-static-link-onnxruntime-2.0.4.aar" \
-            -o local-repo/com/k2fsa/sherpa-onnx/2.0.4/sherpa-onnx-2.0.4.aar
+          curl -fSL --retry 3 "https://github.com/k2fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-static-link-onnxruntime-2.0.4.aar" -o local-repo/com/k2fsa/sherpa-onnx/2.0.4/sherpa-onnx-2.0.4.aar
           ls -lh local-repo/com/k2fsa/sherpa-onnx/2.0.4/sherpa-onnx-2.0.4.aar
 
       - name: Run Unit Tests across all modules
         run: |
+          sed -i 's/\r$//' gradlew
           chmod +x gradlew
-          ./gradlew \
-            :core-common:testDebugUnitTest \
-            :core-audio:testDebugUnitTest \
-            :core-glossary:testDebugUnitTest \
-            :core-packs:testDebugUnitTest \
-            :core-asr:testDebugUnitTest \
-            :core-mt:testDebugUnitTest \
-            :core-tts:testDebugUnitTest \
-            :core-pipeline:testDebugUnitTest \
-            :app:testStandardDebugUnitTest \
-            :app:testOfflineOnlyDebugUnitTest \
-            --no-daemon
+          ./gradlew :core-common:testDebugUnitTest :core-audio:testDebugUnitTest :core-glossary:testDebugUnitTest :core-packs:testDebugUnitTest :core-asr:testDebugUnitTest :core-mt:testDebugUnitTest :core-tts:testDebugUnitTest :core-pipeline:testDebugUnitTest :app:testStandardDebugUnitTest :app:testOfflineOnlyDebugUnitTest --no-daemon
 
       - name: Build Signed Debug & Release APKs (standard + offlineOnly)
         run: |
-          ./gradlew \
-            :app:assembleStandardDebug \
-            :app:assembleOfflineOnlyDebug \
-            :app:assembleStandardRelease \
-            :app:assembleOfflineOnlyRelease \
-            --no-daemon
+          ./gradlew :app:assembleStandardDebug :app:assembleOfflineOnlyDebug :app:assembleStandardRelease :app:assembleOfflineOnlyRelease --no-daemon
 
       - name: Verify APK Signatures & offlineOnly Zero-INTERNET Manifest
         run: |
@@ -79,10 +62,7 @@ jobs:
           else
             echo "[PASS] offlineOnly APK verified 0 INTERNET permission!"
           fi
-          ls -lh app/build/outputs/apk/standard/debug/app-standard-debug.apk \
-                 app/build/outputs/apk/standard/release/app-standard-release.apk \
-                 app/build/outputs/apk/offlineOnly/debug/app-offlineOnly-debug.apk \
-                 app/build/outputs/apk/offlineOnly/release/app-offlineOnly-release.apk
+          ls -lh app/build/outputs/apk/standard/debug/app-standard-debug.apk app/build/outputs/apk/standard/release/app-standard-release.apk app/build/outputs/apk/offlineOnly/debug/app-offlineOnly-debug.apk app/build/outputs/apk/offlineOnly/release/app-offlineOnly-release.apk
 
       - name: Upload Built APKs
         uses: actions/upload-artifact@v4
