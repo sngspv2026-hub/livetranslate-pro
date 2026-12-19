@@ -1,0 +1,6 @@
+# Baseline Profile for LiveTranslate Pro cold-start & 60 fps Compose hot paths
+HSPLcom/livetranslate/pro/MainActivity;->onCreate(Landroid/os/Bundle;)V
+HSPLcom/livetranslate/pro/service/LiveTranslateService;->onStartCommand(Landroid/content/Intent;II)I
+HSPLcom/livetranslate/pro/core/pipeline/LiveTranslationPipeline;->startPipeline()V
+HSPLcom/livetranslate/pro/core/glossary/AhoCorasickMatcher;->findNonOverlappingMatches(Ljava/lang/String;)Ljava/util/List;
+HSPLcom/livetranslate/pro/core/audio/SileroVadSegmenter;->acceptFrame([F)Ljava/util/List;

@@ -1,0 +1,668 @@
+package com.livetranslate.pro.feature.live
+
+import android.app.Activity
+import android.provider.Settings
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AddCircleOutline
+import androidx.compose.material.icons.filled.BatteryStd
+import androidx.compose.material.icons.filled.Book
+import androidx.compose.material.icons.filled.DarkMode
+import androidx.compose.material.icons.filled.Headphones
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Replay
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.SpeakerPhone
+import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Thermostat
+import androidx.compose.material.icons.filled.VolumeUp
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.livetranslate.pro.core.common.model.AudioOutputMode
+import com.livetranslate.pro.core.common.model.PipelinePhase
+import com.livetranslate.pro.core.common.model.SubtitleSegment
+import com.livetranslate.pro.core.common.model.SupportedLanguages
+import com.livetranslate.pro.core.designsystem.LtpColors
+
+/**
+ * Main Instrument-Panel Screen:
+ * - Zero-allocation Canvas waveform (stops collecting automatically when UI pauses/screen off via `collectAsStateWithLifecycle`)
+ * - Glowing breathing round "Постоянный перевод" button (`graphicsLayer` scale, respects power-saving & OS reduced motion)
+ * - Subtitle stream with search, ASR confidence color coding, and 1-tap "Add to Glossary"
+ * - Top telemetry bar (Language, Output, Battery/Temp, Latency ms)
+ * - Bottom control bar (Pause, Repeat, Independent Volume, Quick Glossary, OLED Black-Screen Dimmer)
+ */
+@Composable
+fun LiveScreen(
+    onStartServiceRequested: () -> Unit,
+    onStopServiceRequested: () -> Unit,
+    onOpenGlossary: () -> Unit,
+    viewModel: LiveScreenViewModel = hiltViewModel()
+) {
+    // Lifecycle-aware collection: stops updating UI & animations automatically when screen turns off or app goes to background!
+    val state by viewModel.pipelineState.collectAsStateWithLifecycle()
+    val waveform by viewModel.waveformBars.collectAsStateWithLifecycle()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+
+    val context = LocalContext.current
+    val systemAnimScale = remember(context) {
+        runCatching {
+            Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f)
+        }.getOrDefault(1f)
+    }
+    val animationsEnabled = !settings.powerSavingMode && systemAnimScale > 0f
+
+    var searchQuery by remember { mutableStateOf("") }
+    var showSearch by remember { mutableStateOf(false) }
+    var showVolumeDialog by remember { mutableStateOf(false) }
+    var showLangMenu by remember { mutableStateOf(false) }
+    var showOutputMenu by remember { mutableStateOf(false) }
+    var blackScreenDimmer by remember { mutableStateOf(false) }
+    var glossaryQuickAddTarget by remember { mutableStateOf<SubtitleSegment?>(null) }
+
+    val filteredSubtitles by remember(state.subtitles, searchQuery) {
+        derivedStateOf {
+            if (searchQuery.isBlank()) state.subtitles
+            else state.subtitles.filter {
+                it.sourceText.contains(searchQuery, ignoreCase = true) ||
+                    it.translatedText.contains(searchQuery, ignoreCase = true)
+            }
+        }
+    }
+
+    // OLED Black-Screen power-saver dimmer (no DevicePolicyManager needed; physical Power button also keeps service alive)
+    DisposableEffect(blackScreenDimmer) {
+        val activity = context as? Activity
+        val prevBrightness = activity?.window?.attributes?.screenBrightness ?: -1f
+        if (blackScreenDimmer && activity != null) {
+            val lp = activity.window.attributes
+            lp.screenBrightness = 0.01f
+            activity.window.attributes = lp
+        }
+        onDispose {
+            if (activity != null) {
+                val lp = activity.window.attributes
+                lp.screenBrightness = prevBrightness
+                activity.window.attributes = lp
+            }
+        }
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(MaterialTheme.colorScheme.background)
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            // 1. Top Instrument Telemetry Bar
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                // Source Language Selector (Auto / RU / EN / TR / installed)
+                Box {
+                    FilterChip(
+                        selected = true,
+                        onClick = { showLangMenu = true },
+                        label = {
+                            val label = if (state.sourceLanguageSetting == "auto") {
+                                "Авто (${state.detectedLanguage.uppercase()}) → RU"
+                            } else {
+                                "${state.sourceLanguageSetting.uppercase()} → ${state.targetLanguage.uppercase()}"
+                            }
+                            Text(label, style = MaterialTheme.typography.labelLarge)
+                        }
+                    )
+                    DropdownMenu(expanded = showLangMenu, onDismissRequest = { showLangMenu = false }) {
+                        viewModel.availableSourceLanguages().forEach { code ->
+                            DropdownMenuItem(
+                                text = { Text(SupportedLanguages.displayName(code, settings.uiLanguage)) },
+                                onClick = {
+                                    viewModel.setSourceLanguage(code)
+                                    showLangMenu = false
+                                }
+                            )
+                        }
+                    }
+                }
+
+                // Output Mode Chip
+                Box {
+                    FilterChip(
+                        selected = state.audioDevice.headsetConnected,
+                        onClick = { showOutputMenu = true },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = if (state.outputMode == AudioOutputMode.SPEAKER_ONLY) Icons.Default.SpeakerPhone else Icons.Default.Headphones,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        },
+                        label = {
+                            val txt = when (state.outputMode) {
+                                AudioOutputMode.HEADSET_ONLY -> "Наушники"
+                                AudioOutputMode.SPEAKER_ONLY -> "Динамик"
+                                AudioOutputMode.HEADSET_AND_SPEAKER -> "Оба"
+                            }
+                            Text(txt, maxLines = 1)
+                        }
+                    )
+                    DropdownMenu(expanded = showOutputMenu, onDismissRequest = { showOutputMenu = false }) {
+                        DropdownMenuItem(text = { Text("Только наушники / Bluetooth") }, onClick = {
+                            viewModel.setOutputMode(AudioOutputMode.HEADSET_ONLY); showOutputMenu = false
+                        })
+                        DropdownMenuItem(text = { Text("Динамик телефона (с анти-эхо)") }, onClick = {
+                            viewModel.setOutputMode(AudioOutputMode.SPEAKER_ONLY); showOutputMenu = false
+                        })
+                        DropdownMenuItem(text = { Text("Оба (гарнитура + динамик)") }, onClick = {
+                            viewModel.setOutputMode(AudioOutputMode.HEADSET_AND_SPEAKER); showOutputMenu = false
+                        })
+                    }
+                }
+            }
+
+            // Telemetry Strip: Battery, Temp, Latency ms, Search toggle, Screen-Off Dimmer
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    TelemetryPill(Icons.Default.Speed, "${state.metrics.totalMs} мс", LtpColors.CyanAccent)
+                    TelemetryPill(Icons.Default.BatteryStd, "${state.metrics.batteryPercent}%", LtpColors.EmeraldOk)
+                    TelemetryPill(
+                        Icons.Default.Thermostat,
+                        "${"%.1f".format(state.metrics.temperatureC)}°C",
+                        if (state.metrics.temperatureC >= 40f) LtpColors.AmberAccent else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = { showSearch = !showSearch }, modifier = Modifier.size(34.dp)) {
+                        Icon(Icons.Default.Search, contentDescription = "Поиск субтитров", modifier = Modifier.size(18.dp))
+                    }
+                    IconButton(onClick = { blackScreenDimmer = true }, modifier = Modifier.size(34.dp)) {
+                        Icon(
+                            Icons.Default.DarkMode,
+                            contentDescription = "Выключить экран (OLED)",
+                            tint = LtpColors.AmberAccent,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            }
+
+            if (showSearch) {
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    placeholder = { Text("Поиск по субтитрам...") }
+                )
+            }
+
+            // 2. Central Glowing Continuous Translation Button + Zero-Allocation Live Waveform
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(22.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 14.dp, horizontal = 14.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    BreathingPowerButton(
+                        phase = state.phase,
+                        isRunning = state.isRunning,
+                        animationsEnabled = animationsEnabled,
+                        onClick = {
+                            if (state.isRunning) onStopServiceRequested() else onStartServiceRequested()
+                        }
+                    )
+
+                    Text(
+                        text = phaseLabelRu(state.phase),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = when (state.phase) {
+                            PipelinePhase.LISTENING -> LtpColors.CyanAccent
+                            PipelinePhase.TRANSLATING -> LtpColors.AmberAccent
+                            PipelinePhase.SPEAKING -> LtpColors.EmeraldOk
+                            PipelinePhase.ERROR -> LtpColors.CrimsonAlert
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                    )
+
+                    // Zero-allocation Canvas Waveform
+                    ZeroAllocWaveformCanvas(
+                        bars = waveform,
+                        isActive = state.isRunning && !state.isPaused,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(44.dp)
+                    )
+
+                    if (!state.statusBanner.isNullOrBlank()) {
+                        Text(
+                            text = state.statusBanner!!,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = LtpColors.AmberAccent,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (!state.errorMessage.isNullOrBlank()) {
+                        Text(
+                            text = state.errorMessage!!,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = LtpColors.CrimsonAlert
+                        )
+                    }
+                }
+            }
+
+            // Live partial recognition banner
+            if (state.livePartialSource.isNotBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "… ${state.livePartialSource}",
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = LtpColors.CyanAccent
+                    )
+                }
+            }
+
+            // 3. Live Subtitle Feed (original small gray, translation large crisp white, confidence tinted)
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                contentPadding = PaddingValues(bottom = 6.dp)
+            ) {
+                if (filteredSubtitles.isEmpty()) {
+                    item(key = "empty_placeholder") {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 28.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "Нажмите круглую кнопку выше для постоянного офлайн-перевода.\nПосле запуска можно выключить экран кнопкой питания или иконкой 🌙.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                } else {
+                    items(items = filteredSubtitles, key = { it.id }) { seg ->
+                        SubtitleCard(
+                            segment = seg,
+                            onAddToGlossary = { glossaryQuickAddTarget = seg }
+                        )
+                    }
+                }
+            }
+
+            // 4. Bottom Instrument Control Bar
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surface,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(onClick = viewModel::togglePause, enabled = state.isRunning) {
+                        Icon(
+                            if (state.isPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
+                            contentDescription = "Пауза / Продолжить"
+                        )
+                    }
+                    IconButton(onClick = viewModel::repeatLastPhrase, enabled = state.lastFinalTranslation.isNotBlank()) {
+                        Icon(Icons.Default.Replay, contentDescription = "Повторить последнюю фразу")
+                    }
+                    IconButton(onClick = { showVolumeDialog = true }) {
+                        Icon(Icons.Default.VolumeUp, contentDescription = "Громкость перевода")
+                    }
+                    IconButton(onClick = onOpenGlossary) {
+                        Icon(Icons.Default.Book, contentDescription = "Быстрый глоссарий")
+                    }
+                }
+            }
+        }
+
+        // OLED Black-Screen Mode Overlay (dims brightness to 1% without Device Admin)
+        if (blackScreenDimmer) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black)
+                    .pointerInput(Unit) {
+                        detectTapGestures(onDoubleTap = { blackScreenDimmer = false })
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(
+                        text = if (state.isRunning) "ПЕРЕВОД РАБОТАЕТ В ФОНЕ" else "ЭКРАН ЗАТЕМНЁН",
+                        color = Color(0xFF334155),
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                    Text(
+                        text = "Двойное касание — вернуть экран.\nТакже можно нажать физическую кнопку питания — сервис продолжит работу.",
+                        color = Color(0xFF475569),
+                        style = MaterialTheme.typography.labelSmall,
+                        modifier = Modifier.padding(horizontal = 32.dp)
+                    )
+                }
+            }
+        }
+    }
+
+    // Independent Translation Volume Dialog
+    if (showVolumeDialog) {
+        AlertDialog(
+            onDismissRequest = { showVolumeDialog = false },
+            title = { Text("Громкость перевода (независимо от системы)") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("${(state.volumeGain * 100).toInt()}%")
+                    Slider(
+                        value = state.volumeGain,
+                        onValueChange = viewModel::setVolumeGain,
+                        valueRange = 0.1f..1.6f
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showVolumeDialog = false }) { Text("Готово") }
+            }
+        )
+    }
+
+    // 1-Tap Add Term to Glossary Dialog
+    glossaryQuickAddTarget?.let { seg ->
+        var src by remember(seg.id) { mutableStateOf(seg.sourceText) }
+        var dst by remember(seg.id) { mutableStateOf(seg.translatedText) }
+        AlertDialog(
+            onDismissRequest = { glossaryQuickAddTarget = null },
+            title = { Text("Добавить в глоссарий") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(value = src, onValueChange = { src = it }, label = { Text("Термин (${seg.sourceLanguage.uppercase()})") })
+                    OutlinedTextField(value = dst, onValueChange = { dst = it }, label = { Text("Перевод (${seg.targetLanguage.uppercase()})") })
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    viewModel.quickAddToGlossary(src, dst, seg.sourceLanguage, seg.targetLanguage)
+                    glossaryQuickAddTarget = null
+                }) { Text("Сохранить") }
+            },
+            dismissButton = {
+                TextButton(onClick = { glossaryQuickAddTarget = null }) { Text("Отмена") }
+            }
+        )
+    }
+}
+
+@Composable
+private fun BreathingPowerButton(
+    phase: PipelinePhase,
+    isRunning: Boolean,
+    animationsEnabled: Boolean,
+    onClick: () -> Unit
+) {
+    val pulseScale = if (isRunning && animationsEnabled) {
+        val infinite = rememberInfiniteTransition(label = "breath")
+        val v by infinite.animateFloat(
+            initialValue = 1.0f,
+            targetValue = 1.07f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(1400, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "scale"
+        )
+        v
+    } else {
+        1.0f
+    }
+
+    val ringColor = when (phase) {
+        PipelinePhase.LISTENING -> LtpColors.CyanAccent
+        PipelinePhase.TRANSLATING -> LtpColors.AmberAccent
+        PipelinePhase.SPEAKING -> LtpColors.EmeraldOk
+        PipelinePhase.PAUSED -> LtpColors.AmberAccent
+        PipelinePhase.ERROR -> LtpColors.CrimsonAlert
+        else -> MaterialTheme.colorScheme.outline
+    }
+
+    Box(contentAlignment = Alignment.Center, modifier = Modifier.size(128.dp)) {
+        // Outer soft glow ring animated strictly on GPU via graphicsLayer
+        Box(
+            modifier = Modifier
+                .size(118.dp)
+                .graphicsLayer {
+                    scaleX = pulseScale
+                    scaleY = pulseScale
+                }
+                .clip(CircleShape)
+                .background(
+                    Brush.radialGradient(
+                        colors = listOf(ringColor.copy(alpha = if (isRunning) 0.34f else 0.12f), Color.Transparent)
+                    )
+                )
+        )
+        Box(
+            modifier = Modifier
+                .size(96.dp)
+                .clip(CircleShape)
+                .background(if (isRunning) ringColor.copy(alpha = 0.18f) else MaterialTheme.colorScheme.surfaceVariant)
+                .border(width = 2.5.dp, color = ringColor, shape = CircleShape)
+                .clickable(onClick = onClick),
+            contentAlignment = Alignment.Center
+        ) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Icon(
+                    imageVector = if (isRunning) Icons.Default.Stop else Icons.Default.Mic,
+                    contentDescription = if (isRunning) "Остановить перевод" else "Запустить постоянный перевод",
+                    tint = ringColor,
+                    modifier = Modifier.size(34.dp)
+                )
+                Text(
+                    text = if (isRunning) "СТОП" else "СТАРТ",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = ringColor
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ZeroAllocWaveformCanvas(
+    bars: FloatArray,
+    isActive: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val activeColor = LtpColors.CyanAccent
+    val idleColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+
+    Canvas(modifier = modifier) {
+        val count = bars.size.coerceAtLeast(1)
+        val stepX = size.width / count
+        val midY = size.height / 2f
+        val barWidth = (stepX * 0.52f).coerceAtLeast(2f)
+
+        for (i in 0 until count) {
+            val amp = if (isActive) bars[i].coerceIn(0.06f, 1f) else 0.08f
+            val halfH = (size.height * 0.44f) * amp
+            val x = i * stepX + stepX / 2f
+            drawLine(
+                color = if (isActive && amp > 0.2f) activeColor else idleColor,
+                start = Offset(x, midY - halfH),
+                end = Offset(x, midY + halfH),
+                strokeWidth = barWidth,
+                cap = StrokeCap.Round
+            )
+        }
+    }
+}
+
+@Composable
+private fun SubtitleCard(
+    segment: SubtitleSegment,
+    onAddToGlossary: () -> Unit
+) {
+    val confTint = when {
+        segment.asrConfidence >= 0.85f -> LtpColors.EmeraldOk
+        segment.asrConfidence >= 0.65f -> LtpColors.CyanAccent
+        else -> LtpColors.AmberAccent
+    }
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+    ) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "${segment.sourceLanguage.uppercase()} → ${segment.targetLanguage.uppercase()}  •  ${segment.latencyMs} мс  •  ASR ${(segment.asrConfidence * 100).toInt()}%",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = confTint
+                )
+                IconButton(onClick = onAddToGlossary, modifier = Modifier.size(26.dp)) {
+                    Icon(
+                        Icons.Default.AddCircleOutline,
+                        contentDescription = "В глоссарий",
+                        tint = LtpColors.AmberAccent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+            Text(
+                text = segment.sourceText,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
+                text = segment.translatedText,
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            if (segment.appliedGlossaryTerms.isNotEmpty()) {
+                Text(
+                    text = "Глоссарий: ${segment.appliedGlossaryTerms.joinToString(", ")}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = LtpColors.AmberAccent
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TelemetryPill(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    text: String,
+    tint: Color
+) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+        Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(14.dp))
+        Text(text, style = MaterialTheme.typography.labelSmall, color = tint)
+    }
+}
+
+private fun phaseLabelRu(phase: PipelinePhase): String = when (phase) {
+    PipelinePhase.IDLE -> "Готов к постоянному переводу"
+    PipelinePhase.WARMING_UP -> "Прогрев офлайн-моделей..."
+    PipelinePhase.LISTENING -> "Слушаю речь..."
+    PipelinePhase.TRANSLATING -> "Перевожу фразу..."
+    PipelinePhase.SPEAKING -> "Озвучиваю перевод..."
+    PipelinePhase.PAUSED -> "На паузе"
+    PipelinePhase.ERROR -> "Требуется внимание"
+}
