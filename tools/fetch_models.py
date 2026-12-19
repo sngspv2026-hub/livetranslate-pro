@@ -295,6 +295,17 @@ def export_marian_pair_onnx_int8(
     from onnxruntime.quantization import QuantType, quantize_dynamic
     from transformers import MarianMTModel, MarianTokenizer
 
+    # PyTorch 2.6+ defaults to weights_only=True which rejects legacy pre-1.6 Helsinki-NLP OPUS-MT .bin checkpoints.
+    # Trusted official Helsinki-NLP models load cleanly with weights_only=False.
+    os.environ["TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD"] = "1"
+    _orig_torch_load = torch.load
+
+    def _compat_torch_load(*args, **kwargs):
+        kwargs["weights_only"] = False
+        return _orig_torch_load(*args, **kwargs)
+
+    torch.load = _compat_torch_load
+
     out_dir = MODELS_OUT / src_lang / pack_id
     if out_dir.exists():
         shutil.rmtree(out_dir)
