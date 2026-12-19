@@ -30,11 +30,10 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 /**
- * Production on-device ASR powered by **sherpa-onnx** (v2.0.4):
+ * Production on-device ASR powered by **sherpa-onnx** (v1.12.40 static-link):
+ * - Explicit JNI library check (`sherpa-onnx-jni`) — never swallows `UnsatisfiedLinkError`.
  * - Streaming Zipformer / Transducer (`OnlineRecognizer`) for English (`en`) and Russian (`ru`).
- * - Whisper int8 (`OfflineRecognizer` + `OfflineWhisperModelConfig`) for Turkish (`tr`), multilingual auto-LID, and any dynamically added language packs.
- * - Optional `SpokenLanguageIdentification` via Whisper encoder/decoder when auto-detecting language.
- * - Single empty warm-up run at service startup to eliminate first-phrase JIT/alloc latency.
+ * - Whisper Base int8 (`OfflineRecognizer` + `SpokenLanguageIdentification`) for Turkish (`tr`), Auto-LID, and any additional language packs.
  */
 @Singleton
 class SherpaOnnxRecognizer @Inject constructor(
@@ -54,24 +53,38 @@ class SherpaOnnxRecognizer @Inject constructor(
 
     private var lidEngine: SpokenLanguageIdentification? = null
 
+    @Volatile
+    var lastLoadError: String? = null
+        private set
+
     override val activeEngineName: String
         get() = when {
-            onlineRecognizer != null && offlineWhisper != null -> "sherpa-onnx (Zipformer + Whisper int8)"
+            onlineRecognizer != null && offlineWhisper != null -> "sherpa-onnx (Zipformer + Whisper Base int8)"
             onlineRecognizer != null -> "sherpa-onnx Zipformer ($loadedOnlineLang)"
-            offlineWhisper != null -> "sherpa-onnx Whisper int8"
-            else -> "sherpa-onnx (ожидает языковой пакет)"
+            offlineWhisper != null -> "sherpa-onnx Whisper Base int8"
+            else -> "sherpa-onnx (модели не загружены)"
         }
+
+    fun checkJniLibrary(): Result<Unit> = runCatching {
+        System.loadLibrary("sherpa-onnx-jni")
+    }.onFailure { err ->
+        val msg = "Ошибка загрузки JNI libsherpa-onnx-jni.so: ${err.message}"
+        lastLoadError = msg
+        logger.e("SherpaASR", msg, err)
+    }
 
     override suspend fun warmUp(numThreads: Int, useNnapi: Boolean): Long = withContext(Dispatchers.IO) {
         activeThreads = numThreads.coerceIn(1, 6)
         activeProvider = if (useNnapi) "nnapi" else "cpu"
+        lastLoadError = null
         val t0 = System.nanoTime()
 
-        // Try loading installed Zipformer (en/ru) and/or Whisper (tr/multi) packs from filesDir/models/
+        checkJniLibrary().onFailure { return@withContext 1L }
+
         ensureOnlineZipformer("en") ?: ensureOnlineZipformer("ru")
         ensureWhisperPack("tr")
 
-        val silentSamples = FloatArray(4000) { 0f } // 250 ms silent warm-up buffer
+        val silentSamples = FloatArray(4000) { 0f }
         runCatching {
             onlineRecognizer?.let { rec ->
                 val s = rec.createStream()
@@ -90,7 +103,7 @@ class SherpaOnnxRecognizer @Inject constructor(
         }
 
         val elapsedMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
-        logger.i("SherpaASR", "Warm-up completed in ${elapsedMs}ms (engine=$activeEngineName, threads=$activeThreads, provider=$activeProvider)")
+        logger.i("SherpaASR", "Warm-up completed in ${elapsedMs}ms (engine=$activeEngineName, threads=$activeThreads)")
         elapsedMs
     }
 
@@ -110,9 +123,7 @@ class SherpaOnnxRecognizer @Inject constructor(
             if (txt.isEmpty()) return null
             val avgConf = if (res.ysProbs.isNotEmpty()) {
                 res.ysProbs.map { it.coerceIn(0f, 1f) }.average().toFloat()
-            } else {
-                0.86f
-            }
+            } else 0.86f
             AsrPartial(text = txt, detectedLanguage = lang, confidence = avgConf)
         }.getOrNull()
     }
@@ -124,9 +135,21 @@ class SherpaOnnxRecognizer @Inject constructor(
         qualityMode: QualityMode
     ): AsrResult = withContext(Dispatchers.IO) {
         val t0 = System.nanoTime()
+        val jniCheck = checkJniLibrary()
+        if (jniCheck.isFailure) {
+            return@withContext AsrResult(
+                text = "",
+                detectedLanguage = "en",
+                confidence = 0f,
+                asrLatencyMs = 1L,
+                engineName = activeEngineName,
+                errorMessage = lastLoadError
+            )
+        }
+
         val hint = languageHint.lowercase()
 
-        // 1. If language is EN or RU explicitly and a streaming Zipformer pack is installed -> fastest path!
+        // 1. Explicit EN or RU -> fast streaming Zipformer int8
         if (hint == "en" || hint == "ru") {
             val zipRec = ensureOnlineZipformer(hint)
             if (zipRec != null) {
@@ -149,12 +172,12 @@ class SherpaOnnxRecognizer @Inject constructor(
                     )
                 }.getOrElse { err ->
                     logger.e("SherpaASR", "Zipformer decode error", err)
-                    AsrResult("", hint, 0f, 1L, engineName = activeEngineName, errorMessage = err.message)
+                    AsrResult("", hint, 0f, 1L, engineName = activeEngineName, errorMessage = "Ошибка Zipformer ASR: ${err.message}")
                 }
             }
         }
 
-        // 2. Whisper int8 path for TR, AUTO-LID, or any dynamically added language pack
+        // 2. AUTO-LID, TR, or multilingual -> Whisper Base int8 + SpokenLanguageIdentification
         val whisperRec = ensureWhisperPack(if (hint == SupportedLanguages.AUTO) "tr" else hint)
         if (whisperRec != null) {
             return@withContext runCatching {
@@ -183,24 +206,23 @@ class SherpaOnnxRecognizer @Inject constructor(
                 val finalLang = when {
                     res.lang.isNotBlank() -> res.lang.lowercase()
                     detectedLang.isNotBlank() -> detectedLang
-                    else -> "en"
+                    else -> inferScriptFallback(res.text)
                 }
 
                 AsrResult(
                     text = res.text.trim(),
                     detectedLanguage = finalLang,
-                    confidence = if (res.text.isNotBlank()) 0.85f else 0f,
+                    confidence = if (res.text.isNotBlank()) 0.86f else 0f,
                     asrLatencyMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L),
                     lidLatencyMs = lidMs,
-                    engineName = "sherpa-onnx Whisper int8"
+                    engineName = "sherpa-onnx Whisper Base int8"
                 )
             }.getOrElse { err ->
                 logger.e("SherpaASR", "Whisper decode error", err)
-                AsrResult("", hint, 0f, 1L, engineName = activeEngineName, errorMessage = err.message)
+                AsrResult("", hint, 0f, 1L, engineName = activeEngineName, errorMessage = "Ошибка Whisper ASR: ${err.message}")
             }
         }
 
-        // 3. Honest actionable status when no ASR model pack has been installed yet
         val elapsed = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
         AsrResult(
             text = "",
@@ -208,7 +230,7 @@ class SherpaOnnxRecognizer @Inject constructor(
             confidence = 0f,
             asrLatencyMs = elapsed,
             engineName = activeEngineName,
-            errorMessage = "Не установлен офлайн ASR-пакет для «$languageHint». Откройте «Языковые пакеты» и установите Zipformer/Whisper (.ltp/.zip)."
+            errorMessage = lastLoadError ?: "Не найдена встроенная модель ASR для «$languageHint». Нажмите «Восстановить из встроенных» в разделе Пакеты."
         )
     }
 
@@ -229,6 +251,12 @@ class SherpaOnnxRecognizer @Inject constructor(
         offlineWhisper = null
         loadedWhisperDir = null
         lidEngine = null
+    }
+
+    private fun inferScriptFallback(text: String): String {
+        if (text.count { it in '\u0400'..'\u04FF' } >= 2) return "ru"
+        if (text.count { it in "çğışöüÇĞİŞÖÜ" } >= 1) return "tr"
+        return "en"
     }
 
     private fun ensureOnlineZipformer(lang: String): OnlineRecognizer? {
@@ -263,10 +291,11 @@ class SherpaOnnxRecognizer @Inject constructor(
             onlineRecognizer = created
             onlineStream = created.createStream()
             loadedOnlineLang = lang
-            logger.i("SherpaASR", "Loaded Zipformer streaming ASR for $lang from ${dir.name}")
+            logger.i("SherpaASR", "Loaded Zipformer streaming ASR ($lang) from ${dir.name}")
             created
         }.onFailure { err ->
-            logger.e("SherpaASR", "Failed to load Zipformer ($lang), retrying CPU", err)
+            lastLoadError = "Ошибка загрузки Zipformer ($lang): ${err.message}"
+            logger.e("SherpaASR", lastLoadError!!, err)
             activeProvider = "cpu"
         }.getOrNull()
     }
@@ -279,7 +308,9 @@ class SherpaOnnxRecognizer @Inject constructor(
 
         val encoder = findFirstOnnx(dir, "encoder") ?: return null
         val decoder = findFirstOnnx(dir, "decoder") ?: return null
-        val tokens = File(dir, "tokens.txt").takeIf { it.exists() } ?: return null
+        val tokens = File(dir, "tokens.txt").takeIf { it.exists() }
+            ?: dir.listFiles()?.firstOrNull { it.name.endsWith("tokens.txt") }
+            ?: return null
 
         return runCatching {
             offlineWhisper?.release()
@@ -290,7 +321,7 @@ class SherpaOnnxRecognizer @Inject constructor(
                     whisper = OfflineWhisperModelConfig(
                         encoder = encoder.absolutePath,
                         decoder = decoder.absolutePath,
-                        language = "", // Auto-LID across multilingual Whisper
+                        language = "", // Auto-LID across EN, TR, RU
                         task = "transcribe"
                     ),
                     tokens = tokens.absolutePath,
@@ -303,7 +334,6 @@ class SherpaOnnxRecognizer @Inject constructor(
             offlineWhisper = created
             loadedWhisperDir = dir.absolutePath
 
-            // Also attach SpokenLanguageIdentification reusing same Whisper encoder/decoder files via mmap
             lidEngine = runCatching {
                 SpokenLanguageIdentification(
                     assetManager = null,
@@ -318,18 +348,21 @@ class SherpaOnnxRecognizer @Inject constructor(
                 )
             }.getOrNull()
 
-            logger.i("SherpaASR", "Loaded Whisper int8 ASR+LID from ${dir.name}")
+            logger.i("SherpaASR", "Loaded Whisper Base int8 ASR+LID from ${dir.name}")
             created
         }.onFailure { err ->
-            logger.e("SherpaASR", "Failed to load Whisper int8, falling back to CPU", err)
+            lastLoadError = "Ошибка загрузки Whisper Base int8: ${err.message}"
+            logger.e("SherpaASR", lastLoadError!!, err)
             activeProvider = "cpu"
         }.getOrNull()
     }
 
-    private fun findFirstOnnx(dir: File, keyword: String): File? =
-        dir.listFiles()?.firstOrNull { f ->
-            f.isFile && f.name.endsWith(".onnx", ignoreCase = true) && f.name.contains(keyword, ignoreCase = true)
-        }
+    private fun findFirstOnnx(dir: File, keyword: String): File? {
+        val all = dir.listFiles()?.filter {
+            it.isFile && it.name.endsWith(".onnx", ignoreCase = true) && it.name.contains(keyword, ignoreCase = true)
+        }.orEmpty()
+        return all.firstOrNull { it.name.contains("int8", ignoreCase = true) } ?: all.firstOrNull()
+    }
 }
 
 @Module

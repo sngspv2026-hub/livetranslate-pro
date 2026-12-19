@@ -8,6 +8,7 @@ import com.livetranslate.pro.core.packs.LanguagePackManager
 import com.livetranslate.pro.core.packs.PackComponentType
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.int
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
@@ -17,10 +18,9 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 /**
- * On-device OPUS-MT (Marian) int8 neural translation runner using ONNX Runtime (`OrtSession`)
- * loaded directly from disk file paths so OS memory-maps (`mmap`) model weights without duplicate heap copies.
- * Supports configurable CPU threads (`intraOpNumThreads`), optional NNAPI with automatic CPU fallback,
- * and greedy decoding with EOS termination.
+ * On-device OPUS-MT (Marian) int8 neural translation engine powered by ONNX Runtime Android (`mmap`).
+ * Reads `model_meta.json` (`eosId`, `padId`, `decoderStartId`, `unkId`) exported by `tools/fetch_models.py`
+ * and explicitly checks `OrtEnvironment` JNI availability without swallowing `UnsatisfiedLinkError`.
  */
 @Singleton
 class MarianOnnxTranslator @Inject constructor(
@@ -33,7 +33,9 @@ class MarianOnnxTranslator @Inject constructor(
         val tokenToId: Map<String, Int>,
         val idToToken: Map<Int, String>,
         val eosId: Int,
-        val padId: Int
+        val padId: Int,
+        val decoderStartId: Int,
+        val unkId: Int
     )
 
     private val env: OrtEnvironment by lazy { OrtEnvironment.getEnvironment() }
@@ -45,6 +47,18 @@ class MarianOnnxTranslator @Inject constructor(
 
     @Volatile
     private var useNnapi: Boolean = false
+
+    @Volatile
+    var lastError: String? = null
+        private set
+
+    fun checkJniLibrary(): Result<Unit> = runCatching {
+        OrtEnvironment.getEnvironment()
+        Unit
+    }.onFailure { err ->
+        lastError = "Ошибка загрузки JNI ONNX Runtime: ${err.message}"
+        logger.e("MarianONNX", lastError!!, err)
+    }
 
     fun configure(threads: Int, nnapi: Boolean) {
         numThreads = threads.coerceIn(1, 6)
@@ -76,8 +90,8 @@ class MarianOnnxTranslator @Inject constructor(
             )
             val encoderHidden = encoderResult[0] as OnnxTensor
 
-            val generated = mutableListOf(pair.padId.toLong())
-            val maxTokens = (inputIds.size * 2 + 12).coerceIn(16, 128)
+            val generated = mutableListOf(pair.decoderStartId.toLong())
+            val maxTokens = (inputIds.size * 2 + 16).coerceIn(16, 128)
 
             try {
                 for (step in 0 until maxTokens) {
@@ -106,7 +120,8 @@ class MarianOnnxTranslator @Inject constructor(
 
             decodeTokens(generated.drop(1).map { it.toInt() }, pair)
         }.onFailure { err ->
-            logger.e("MarianONNX", "Inference error for $sourceLang->$targetLang", err)
+            lastError = "Ошибка инференса Marian ONNX ($sourceLang→$targetLang): ${err.message}"
+            logger.e("MarianONNX", lastError!!, err)
         }.getOrNull()
     }
 
@@ -133,11 +148,9 @@ class MarianOnnxTranslator @Inject constructor(
                 setIntraOpNumThreads(numThreads)
                 setInterOpNumThreads(1)
                 setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                if (useNnapi) {
-                    runCatching { addNnapi() }
-                }
+                if (useNnapi) runCatching { addNnapi() }
             }
-            // Passing file path strings lets ONNX Runtime use OS mmap rather than copying weights into JVM heap
+            // File-path overload allows ONNX Runtime to use OS mmap without duplicating weights in JVM heap
             val enc = env.createSession(encFile.absolutePath, opts)
             val dec = env.createSession(decFile.absolutePath, opts)
 
@@ -149,28 +162,37 @@ class MarianOnnxTranslator @Inject constructor(
                 tok2Id[k] = id
                 id2Tok[id] = k
             }
-            val eosId = tok2Id["</s>"] ?: 0
-            val padId = tok2Id["<pad>"] ?: eosId
-            val loaded = LoadedMarianPair(enc, dec, tok2Id, id2Tok, eosId, padId)
+
+            val metaFile = File(dir, "model_meta.json")
+            val metaObj = if (metaFile.exists()) {
+                runCatching { json.parseToJsonElement(metaFile.readText()).jsonObject }.getOrNull()
+            } else null
+
+            val eosId = metaObj?.get("eosId")?.jsonPrimitive?.intOrNull ?: tok2Id["</s>"] ?: 0
+            val padId = metaObj?.get("padId")?.jsonPrimitive?.intOrNull ?: tok2Id["<pad>"] ?: eosId
+            val startId = metaObj?.get("decoderStartId")?.jsonPrimitive?.intOrNull ?: padId
+            val unkId = metaObj?.get("unkId")?.jsonPrimitive?.intOrNull ?: tok2Id["<unk>"] ?: 1
+
+            val loaded = LoadedMarianPair(enc, dec, tok2Id, id2Tok, eosId, padId, startId, unkId)
             sessions[key] = loaded
-            logger.i("MarianONNX", "Loaded mmap OPUS-MT int8 model $key (threads=$numThreads, nnapi=$useNnapi)")
+            lastError = null
+            logger.i("MarianONNX", "Loaded mmap OPUS-MT int8 $key (eos=$eosId, pad=$padId, start=$startId, threads=$numThreads)")
             loaded
         }.onFailure { err ->
-            logger.e("MarianONNX", "Failed to load Marian ONNX pair $key", err)
+            lastError = "Ошибка загрузки Marian ONNX ($key): ${err.message}"
+            logger.e("MarianONNX", lastError!!, err)
         }.getOrNull()
     }
 
     private fun encodeTokens(text: String, pair: LoadedMarianPair): LongArray {
-        val unk = pair.tokenToId["<unk>"] ?: 1
         val ids = ArrayList<Long>()
-        val words = text.trim().split(Regex("\\s+"))
+        val words = text.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
         for (w in words) {
             val sp = "\u2581$w"
             val direct = pair.tokenToId[sp] ?: pair.tokenToId[w]
             if (direct != null) {
                 ids.add(direct.toLong())
             } else {
-                // Greedy longest-subword split compatible with SentencePiece vocab.json
                 var pos = 0
                 val target = sp
                 while (pos < target.length) {
@@ -189,7 +211,7 @@ class MarianOnnxTranslator @Inject constructor(
                         ids.add(matched.toLong())
                         pos = end
                     } else {
-                        ids.add(unk.toLong())
+                        ids.add(pair.unkId.toLong())
                         pos++
                     }
                 }
@@ -202,9 +224,9 @@ class MarianOnnxTranslator @Inject constructor(
     private fun decodeTokens(ids: List<Int>, pair: LoadedMarianPair): String {
         val raw = ids.mapNotNull { id ->
             val tok = pair.idToToken[id] ?: return@mapNotNull null
-            if (tok == "<pad>" || tok == "</s>" || tok == "<s>") null else tok
+            if (id == pair.padId || id == pair.eosId || tok == "<pad>" || tok == "</s>" || tok == "<s>") null else tok
         }.joinToString("")
-        return raw.replace('\u2581', ' ').trim()
+        return raw.replace('\u2581', ' ').replace(Regex("\\s+"), " ").trim()
     }
 
     @Suppress("UNCHECKED_CAST")

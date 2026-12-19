@@ -8,6 +8,11 @@ import kotlinx.coroutines.flow.StateFlow
 data class AudioFrame(
     val pcmFloat: FloatArray,
     val rmsNormalized: Float,
+    val dbfs: Float,
+    val appliedGain: Float,
+    val activeSourceLabel: String,
+    val activeInputDeviceLabel: String,
+    val zeroLevelWarning: Boolean,
     val timestampMs: Long
 )
 
@@ -21,7 +26,11 @@ data class VadSpeechChunk(
 
 interface AudioInput {
     val waveformBars: StateFlow<FloatArray>
-    fun captureStream(sourceMode: AudioInputSourceMode): Flow<AudioFrame>
+    fun captureStream(
+        sourceMode: AudioInputSourceMode,
+        manualGainProvider: () -> Float,
+        agcEnabledProvider: () -> Boolean
+    ): Flow<AudioFrame>
     fun stop()
 }
 

@@ -16,8 +16,10 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 /**
- * Routes audio output across Bluetooth/Wired headset, phone loudspeaker, or dual mode
- * using `AudioManager.setCommunicationDevice()` on Android 12+ (API 31+) with clean legacy fallback.
+ * Routes audio input & output cleanly across Bluetooth/Wired headset and built-in phone mic/speaker:
+ * - Emits `deviceChangeGeneration` whenever a headset connects/disconnects so `AudioRecordInput` can rebind cleanly.
+ * - Explicitly finds `TYPE_BUILTIN_MIC` when no headset is connected (critical on Xiaomi/HyperOS!).
+ * - Uses `AudioManager.setCommunicationDevice()` (API 31+) with clean legacy fallback.
  */
 @Singleton
 class AudioRouter @Inject constructor(
@@ -30,6 +32,9 @@ class AudioRouter @Inject constructor(
     private val _deviceSnapshot = MutableStateFlow(AudioDeviceSnapshot())
     val deviceSnapshot: StateFlow<AudioDeviceSnapshot> = _deviceSnapshot.asStateFlow()
 
+    private val _deviceChangeGeneration = MutableStateFlow(0)
+    val deviceChangeGeneration: StateFlow<Int> = _deviceChangeGeneration.asStateFlow()
+
     @Volatile
     private var activeMode: AudioOutputMode = AudioOutputMode.HEADSET_ONLY
 
@@ -38,12 +43,14 @@ class AudioRouter @Inject constructor(
             val snap = refreshDevices()
             logger.i("AudioRouter", "Audio device added -> headset=${snap.headsetConnected} (${snap.headsetName})")
             applyOutputMode(activeMode)
+            _deviceChangeGeneration.value = _deviceChangeGeneration.value + 1
         }
 
         override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
             val snap = refreshDevices()
             logger.i("AudioRouter", "Audio device removed -> headset=${snap.headsetConnected}")
             applyOutputMode(activeMode)
+            _deviceChangeGeneration.value = _deviceChangeGeneration.value + 1
         }
     }
 
@@ -54,23 +61,59 @@ class AudioRouter @Inject constructor(
         }
     }
 
+    fun isUnprocessedSupported(): Boolean = runCatching {
+        audioManager?.getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED) == "true"
+    }.getOrDefault(false)
+
+    fun findPreferredInputDevice(): Pair<AudioDeviceInfo?, String> {
+        val am = audioManager ?: return null to "Встроенный микрофон"
+        val inputs = runCatching { am.getDevices(AudioManager.GET_DEVICES_INPUTS) }.getOrDefault(emptyArray())
+        val wiredMic = inputs.firstOrNull { isWiredInput(it) }
+        val btMic = inputs.firstOrNull { isBluetoothInput(it) }
+        val builtIn = inputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC }
+
+        // Without headphones -> explicitly select TYPE_BUILTIN_MIC!
+        val chosen = wiredMic ?: btMic ?: builtIn
+        val label = when {
+            wiredMic != null -> "Микрофон гарнитуры (проводной)"
+            btMic != null -> "Bluetooth-микрофон (${btMic.productName?.toString().orEmpty().ifBlank { "BT" }})"
+            builtIn != null -> "Встроенный микрофон телефона"
+            else -> "Микрофон по умолчанию"
+        }
+        return chosen to label
+    }
+
+    fun findPreferredOutputDevice(mode: AudioOutputMode): AudioDeviceInfo? {
+        val am = audioManager ?: return null
+        val outputs = runCatching { am.getDevices(AudioManager.GET_DEVICES_OUTPUTS) }.getOrDefault(emptyArray())
+        val bt = outputs.firstOrNull { isBluetoothOutput(it) }
+        val wired = outputs.firstOrNull { isWiredOutput(it) }
+        val speaker = outputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+        return when (mode) {
+            AudioOutputMode.HEADSET_ONLY -> wired ?: bt ?: speaker
+            AudioOutputMode.SPEAKER_ONLY -> speaker
+            AudioOutputMode.HEADSET_AND_SPEAKER -> speaker
+        }
+    }
+
     fun refreshDevices(): AudioDeviceSnapshot {
         val am = audioManager ?: return _deviceSnapshot.value
         val outputs = runCatching { am.getDevices(AudioManager.GET_DEVICES_OUTPUTS) }.getOrDefault(emptyArray())
         val bt = outputs.firstOrNull { isBluetoothOutput(it) }
         val wired = outputs.firstOrNull { isWiredOutput(it) }
-        val chosen = bt ?: wired
+        val chosen = wired ?: bt
         val connected = chosen != null
         val name = chosen?.productName?.toString()?.trim().orEmpty().ifBlank {
             when {
-                bt != null -> "Bluetooth-гарнитура"
                 wired != null -> "Проводные наушники"
+                bt != null -> "Bluetooth-гарнитура"
                 else -> ""
             }
         }
+        val (_, inputLabel) = findPreferredInputDevice()
         val speakerInvolved = isSpeakerInvolved(activeMode, connected)
         val summary = when (activeMode) {
-            AudioOutputMode.HEADSET_ONLY -> if (connected) "Наушники ($name)" else "Нет гарнитуры (динамик)"
+            AudioOutputMode.HEADSET_ONLY -> if (connected) "Наушники ($name)" else "Динамик (гарнитура не подкл.)"
             AudioOutputMode.SPEAKER_ONLY -> "Динамик телефона"
             AudioOutputMode.HEADSET_AND_SPEAKER -> if (connected) "Наушники + Динамик" else "Динамик телефона"
         }
@@ -79,6 +122,7 @@ class AudioRouter @Inject constructor(
             headsetName = name,
             isBluetooth = bt != null,
             isWired = wired != null,
+            activeInputDeviceLabel = inputLabel,
             activeOutputSummary = summary,
             echoSuppressionActive = speakerInvolved
         )
@@ -105,17 +149,17 @@ class AudioRouter @Inject constructor(
                     if (snap.headsetConnected) {
                         routeToHeadset(am)
                     } else {
-                        routeToSpeaker(am, enterCommunication = false)
+                        // No headset connected -> keep MODE_NORMAL so built-in mic isn't hijacked by telephony SCO!
+                        releaseCommunicationToNormal(am)
                     }
                 }
-                AudioOutputMode.SPEAKER_ONLY -> {
-                    routeToSpeaker(am, enterCommunication = snap.headsetConnected)
-                }
+                AudioOutputMode.SPEAKER_ONLY,
                 AudioOutputMode.HEADSET_AND_SPEAKER -> {
-                    // Android hardware audio HAL routes a single communication sink at a time;
-                    // for simultaneous intelligibility we prefer speaker with echo-guard active
-                    // while leaving A2DP media available if user plays media.
-                    routeToSpeaker(am, enterCommunication = snap.headsetConnected)
+                    if (snap.headsetConnected) {
+                        routeToSpeakerOverridingHeadset(am)
+                    } else {
+                        releaseCommunicationToNormal(am)
+                    }
                 }
             }
         }.onFailure {
@@ -126,53 +170,42 @@ class AudioRouter @Inject constructor(
 
     fun releaseRouting() {
         val am = audioManager ?: return
-        runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                am.clearCommunicationDevice()
-            } else {
-                @Suppress("DEPRECATION")
-                am.isBluetoothScoOn = false
-                @Suppress("DEPRECATION")
-                am.stopBluetoothSco()
-                @Suppress("DEPRECATION")
-                am.isSpeakerphoneOn = false
-            }
-            am.mode = AudioManager.MODE_NORMAL
+        runCatching { releaseCommunicationToNormal(am) }
+    }
+
+    private fun releaseCommunicationToNormal(am: AudioManager) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            am.clearCommunicationDevice()
+        } else {
+            @Suppress("DEPRECATION")
+            am.isBluetoothScoOn = false
+            @Suppress("DEPRECATION")
+            am.stopBluetoothSco()
+            @Suppress("DEPRECATION")
+            am.isSpeakerphoneOn = false
         }
+        am.mode = AudioManager.MODE_NORMAL
     }
 
     private fun routeToHeadset(am: AudioManager) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            am.mode = AudioManager.MODE_IN_COMMUNICATION
-            val headset = am.availableCommunicationDevices.firstOrNull {
-                isBluetoothOutput(it) || isWiredOutput(it)
-            }
-            if (headset != null) {
-                am.setCommunicationDevice(headset)
-            } else {
-                am.clearCommunicationDevice()
-                am.mode = AudioManager.MODE_NORMAL
-            }
+            // Keep MODE_NORMAL for A2DP stereo / wired playback unless BT SCO mic is explicitly needed
+            am.clearCommunicationDevice()
+            am.mode = AudioManager.MODE_NORMAL
         } else {
-            am.mode = AudioManager.MODE_IN_COMMUNICATION
+            am.mode = AudioManager.MODE_NORMAL
             @Suppress("DEPRECATION")
             am.isSpeakerphoneOn = false
         }
     }
 
-    private fun routeToSpeaker(am: AudioManager, enterCommunication: Boolean) {
-        if (enterCommunication) {
-            am.mode = AudioManager.MODE_IN_COMMUNICATION
-        }
+    private fun routeToSpeakerOverridingHeadset(am: AudioManager) {
+        am.mode = AudioManager.MODE_IN_COMMUNICATION
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val speaker = am.availableCommunicationDevices.firstOrNull {
                 it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
             }
-            if (speaker != null && enterCommunication) {
-                am.setCommunicationDevice(speaker)
-            } else {
-                am.clearCommunicationDevice()
-            }
+            if (speaker != null) am.setCommunicationDevice(speaker) else am.clearCommunicationDevice()
         } else {
             @Suppress("DEPRECATION")
             am.isBluetoothScoOn = false
@@ -180,6 +213,13 @@ class AudioRouter @Inject constructor(
             am.isSpeakerphoneOn = true
         }
     }
+
+    private fun isBluetoothInput(info: AudioDeviceInfo): Boolean =
+        info.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && info.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
+
+    private fun isWiredInput(info: AudioDeviceInfo): Boolean =
+        info.type == AudioDeviceInfo.TYPE_WIRED_HEADSET || info.type == AudioDeviceInfo.TYPE_USB_HEADSET
 
     private fun isBluetoothOutput(info: AudioDeviceInfo): Boolean =
         info.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||

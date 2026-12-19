@@ -11,8 +11,10 @@ enum class AudioOutputMode {
 
 @Serializable
 enum class AudioInputSourceMode {
-    VOICE_COMMUNICATION,
-    UNPROCESSED
+    VOICE_RECOGNITION,
+    MIC,
+    UNPROCESSED,
+    VOICE_COMMUNICATION
 }
 
 @Serializable
@@ -37,6 +39,7 @@ enum class UiThemeMode {
 
 enum class PipelinePhase {
     IDLE,
+    EXTRACTING_MODELS,
     WARMING_UP,
     LISTENING,
     TRANSLATING,
@@ -65,6 +68,7 @@ data class DeviceProfile(
     val totalRamMb: Long = 4096L,
     val recommendedThreads: Int = 4,
     val useNnapi: Boolean = false,
+    val unprocessedAudioSupported: Boolean = false,
     val benchmarkCompleted: Boolean = false,
     val benchmarkAsrMs: Long = 0L,
     val benchmarkMtMs: Long = 0L,
@@ -108,6 +112,7 @@ data class AudioDeviceSnapshot(
     val headsetName: String = "",
     val isBluetooth: Boolean = false,
     val isWired: Boolean = false,
+    val activeInputDeviceLabel: String = "Встроенный микрофон",
     val activeOutputSummary: String = "Динамик телефона",
     val echoSuppressionActive: Boolean = false
 )
@@ -125,10 +130,15 @@ data class PipelineState(
     val lastFinalTranslation: String = "",
     val subtitles: List<SubtitleSegment> = emptyList(),
     val audioDevice: AudioDeviceSnapshot = AudioDeviceSnapshot(),
+    val micLevelDbfs: Float = -60f,
+    val vadSpeechActive: Boolean = false,
+    val activeInputSourceLabel: String = "VOICE_RECOGNITION",
+    val zeroMicLevelWarning: Boolean = false,
     val metrics: StageMetrics = StageMetrics(),
     val deviceProfile: DeviceProfile = DeviceProfile(),
     val volumeGain: Float = 1.0f,
     val outputMode: AudioOutputMode = AudioOutputMode.HEADSET_ONLY,
+    val missingModelsWarning: Boolean = false,
     val statusBanner: String? = null,
     val errorMessage: String? = null
 )
@@ -138,12 +148,15 @@ data class AppSettings(
     val sourceLanguage: String = "auto",
     val targetLanguage: String = "ru",
     val outputMode: AudioOutputMode = AudioOutputMode.HEADSET_ONLY,
-    val inputSourceMode: AudioInputSourceMode = AudioInputSourceMode.VOICE_COMMUNICATION,
+    val inputSourceMode: AudioInputSourceMode = AudioInputSourceMode.VOICE_RECOGNITION,
+    val micSensitivityGain: Float = 1.6f,
+    val autoGainControl: Boolean = true,
     val qualityMode: QualityMode = QualityMode.BALANCED,
     val catchUpPolicy: CatchUpPolicy = CatchUpPolicy.SPEED_UP_TTS,
     val catchUpThresholdMs: Long = 3000L,
-    val vadSensitivity: Float = 0.5f,
+    val vadSensitivity: Float = 0.35f,
     val vadSilencePauseMs: Int = 400,
+    val skipWhenSourceIsRussian: Boolean = true,
     val ttsVoiceId: String = "ru_irina",
     val ttsSpeed: Float = 1.05f,
     val ttsPitch: Float = 1.0f,
@@ -157,8 +170,9 @@ data class AppSettings(
     val keepHistory: Boolean = true,
     val logSpeechContent: Boolean = false,
     val batteryThrottlePercent: Int = 15,
-    val packCatalogUrl: String = "https://example.invalid/livetranslate-pro/catalog.json",
+    val packCatalogUrl: String = "",
     val onboardingCompleted: Boolean = false,
+    val initialSelfTestDone: Boolean = false,
     val enabledGlossaryDomains: Set<String> = setOf("drilling", "oil_gas", "mechanical", "electrical", "it")
 )
 

@@ -241,6 +241,10 @@ def monitor_and_download(client: GitHubClient, owner: str, target_sha: str) -> N
     DIST_DIR.mkdir(parents=True, exist_ok=True)
     saved = 0
     for art in artifacts:
+        # Download the primary full offline APK (offlineOnly stays available in GitHub Actions UI too)
+        if art["name"] != "livetranslate-pro-full-apk" and len(artifacts) > 1:
+            print(f"[GitHub Actions] Skipping secondary artifact '{art['name']}' for fast download (available on GitHub).")
+            continue
         print(f"[GitHub Actions] Downloading artifact '{art['name']}'...")
         zip_bytes = client.request("GET", "", full_url=art["archive_download_url"])
         with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
@@ -249,7 +253,7 @@ def monitor_and_download(client: GitHubClient, owner: str, target_sha: str) -> N
                 out_path.write_bytes(zf.read(member))
                 print(f"[OK] Saved: {out_path} ({out_path.stat().st_size} bytes)")
                 saved += 1
-    print(f"\n=== LIVETRANSLATE PRO CLOUD BUILD COMPLETE ({saved} APKs downloaded) ===")
+    print(f"\n=== LIVETRANSLATE PRO CLOUD BUILD COMPLETE ({saved} APK downloaded) ===")
 
 
 def main() -> int:

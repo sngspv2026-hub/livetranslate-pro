@@ -15,9 +15,8 @@ import javax.inject.Singleton
 import kotlin.math.tanh
 
 /**
- * Low-latency `AudioTrack` PCM output with independent translation volume control,
- * `USAGE_VOICE_COMMUNICATION` / `USAGE_ASSISTANCE_ACCESSIBILITY` attributes,
- * and automatic `EchoGuardController` notification.
+ * Low-latency `AudioTrack` PCM output with explicit `preferredDevice` routing,
+ * independent volume boost (soft-clipped), and guaranteed `EchoGuardController` release.
  */
 @Singleton
 class LowLatencyAudioTrackOutput @Inject constructor(
@@ -45,7 +44,6 @@ class LowLatencyAudioTrackOutput @Inject constructor(
         val gain = volumeGain.coerceIn(0f, 1.8f)
         for (i in samples.indices) {
             val scaled = samples[i] * gain
-            // Soft clipping prevents harsh digital distortion when volume boost > 1.0x
             val clamped = if (scaled > 1f || scaled < -1f) tanh(scaled.toDouble()).toFloat() else scaled
             pcm16[i] = (clamped * 32767f).toInt().coerceIn(-32768, 32767).toShort()
         }
@@ -56,10 +54,10 @@ class LowLatencyAudioTrackOutput @Inject constructor(
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(4096)
 
-        val usage = if (outputMode == AudioOutputMode.HEADSET_ONLY && audioRouter.deviceSnapshot.value.headsetConnected) {
+        val usage = if (outputMode == AudioOutputMode.SPEAKER_ONLY && audioRouter.deviceSnapshot.value.headsetConnected) {
             AudioAttributes.USAGE_VOICE_COMMUNICATION
         } else {
-            AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY
+            AudioAttributes.USAGE_MEDIA
         }
 
         val track = AudioTrack.Builder()
@@ -80,6 +78,10 @@ class LowLatencyAudioTrackOutput @Inject constructor(
             .setBufferSizeInBytes(minBuf * 2)
             .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
             .build()
+
+        audioRouter.findPreferredOutputDevice(outputMode)?.let { dev ->
+            runCatching { track.preferredDevice = dev }
+        }
 
         activeTrack = track
         _isPlaying.value = true

@@ -25,4 +25,13 @@ class EchoGuardControllerTest {
         // After reverb tail expires -> mic reopens
         assertFalse(guard.shouldGateMicrophone(isSpeakerInvolved = true, nowMs = 2300L))
     }
+
+    @Test
+    fun `hard watchdog timeout auto-releases stuck speaker gate if TTS callback is lost`() {
+        val guard = EchoGuardController().apply { maxGateDurationMs = 5_000L }
+        guard.onTtsPlaybackStateChanged(true, nowMs = 1000L)
+        assertTrue(guard.shouldGateMicrophone(isSpeakerInvolved = true, nowMs = 4000L))
+        // Exceeds 5s hard timeout without onDone callback -> MUST auto-release so mic never sticks!
+        assertFalse(guard.shouldGateMicrophone(isSpeakerInvolved = true, nowMs = 6500L))
+    }
 }

@@ -24,7 +24,7 @@ android {
 
 dependencies {
     api(project(":core-common"))
-    implementation("com.k2fsa:sherpa-onnx:2.0.4")
+    implementation("com.k2fsa:sherpa-onnx:1.12.40")
     implementation(libs.androidx.core.ktx)
     implementation(libs.hilt.android)
     ksp(libs.hilt.compiler)

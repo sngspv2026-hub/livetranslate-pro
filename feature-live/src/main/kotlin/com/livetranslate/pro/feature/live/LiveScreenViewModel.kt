@@ -46,6 +46,9 @@ class LiveScreenViewModel @Inject constructor(
     fun setVolumeGain(gain: Float) = pipeline.setVolumeGain(gain)
     fun togglePause() = pipeline.togglePause()
     fun repeatLastPhrase() = pipeline.repeatLastPhrase()
+    fun restoreBundledModels() {
+        viewModelScope.launch { pipeline.restoreBundledModels() }
+    }
 
     fun quickAddToGlossary(sourceTerm: String, targetTerm: String, sourceLang: String, targetLang: String) {
         if (sourceTerm.isBlank() || targetTerm.isBlank()) return

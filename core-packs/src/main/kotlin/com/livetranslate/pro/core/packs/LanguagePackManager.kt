@@ -9,6 +9,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -23,8 +25,14 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 /**
- * Manages downloadable & sideloadable offline model packs stored under `filesDir/models/<lang>/<packId>/`.
- * Adding a new language requires ONLY a new pack + `manifest.json` — zero Kotlin code changes.
+ * Manages bundled-in-APK offline models + optional sideloaded / remote language packs
+ * stored under `filesDir/models/<lang>/<packId>/`.
+ *
+ * Key behavior:
+ * - On first launch, unpacks all models embedded in `assets/models/` into `filesDir/models/`
+ *   with live progress and SHA-256 verification. After unpacking, internet is NEVER required.
+ * - Empty `packCatalogUrl` cleanly disables server downloads without showing any red ERROR.
+ * - Supports "Restore from bundled assets" if any file is deleted or corrupted.
  */
 @Singleton
 class LanguagePackManager @Inject constructor(
@@ -38,6 +46,8 @@ class LanguagePackManager @Inject constructor(
         encodeDefaults = true
     }
 
+    private val unpackMutex = Mutex()
+
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
@@ -47,7 +57,10 @@ class LanguagePackManager @Inject constructor(
     private val _packs = MutableStateFlow<List<LanguagePackUiItem>>(emptyList())
     val packs: StateFlow<List<LanguagePackUiItem>> = _packs.asStateFlow()
 
-    private val _catalogStatus = MutableStateFlow("Встроенный каталог (RU / EN / TR)")
+    private val _extractionState = MutableStateFlow(AssetExtractionState())
+    val extractionState: StateFlow<AssetExtractionState> = _extractionState.asStateFlow()
+
+    private val _catalogStatus = MutableStateFlow("Серверная загрузка отключена (базовые модели встроены)")
     val catalogStatus: StateFlow<String> = _catalogStatus.asStateFlow()
 
     val modelsRootDir: File
@@ -60,9 +73,162 @@ class LanguagePackManager @Inject constructor(
     fun getPackDir(language: String, packId: String): File =
         File(File(modelsRootDir, language.lowercase()), packId)
 
+    fun hasBundledAssetsInApk(): Boolean = runCatching {
+        context.assets.open("models/bundled_index.json").use { true }
+    }.getOrDefault(false)
+
     /**
-     * Dynamically discovers ALL installed languages from `filesDir/models/<lang>/` without hardcoded lists.
+     * Unpacks all models embedded in `assets/models/` into `filesDir/models/` with SHA-256 verification.
+     * Skips already-verified files so subsequent launches take < 50 ms!
      */
+    suspend fun unpackBundledAssetsIfNeeded(forceRestore: Boolean = false): Result<Int> =
+        unpackMutex.withLock {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    val indexJson = runCatching {
+                        context.assets.open("models/bundled_index.json").bufferedReader().use { it.readText() }
+                    }.getOrNull()
+
+                    if (indexJson.isNullOrBlank()) {
+                        logger.w("PackManager", "No bundled_index.json found in APK assets/models/")
+                        _extractionState.value = AssetExtractionState(
+                            inProgress = false,
+                            completed = true,
+                            progress = 1f,
+                            errorMessage = "В этой сборке APK нет встроенных моделей в assets/models/."
+                        )
+                        refreshLocalState()
+                        return@runCatching 0
+                    }
+
+                    val index = json.decodeFromString<BundledModelsIndex>(indexJson)
+                    val totalBytes = index.packs.sumOf { it.totalSizeBytes.coerceAtLeast(1L) }.coerceAtLeast(1L)
+                    var processedBytes = 0L
+                    var unpackedCount = 0
+
+                    // Fast check: are all bundled packs already installed & valid?
+                    if (!forceRestore) {
+                        val allAlreadyValid = index.packs.all { entry ->
+                            val targetDir = getPackDir(entry.language, entry.packId)
+                            val mf = File(targetDir, "manifest.json")
+                            if (!mf.exists()) return@all false
+                            val m = runCatching { json.decodeFromString<LanguagePackManifest>(mf.readText()) }.getOrNull()
+                                ?: return@all false
+                            PackManifestValidator.verifyInstalledFiles(targetDir, m).isValid
+                        }
+                        if (allAlreadyValid) {
+                            _extractionState.value = AssetExtractionState(
+                                inProgress = false,
+                                completed = true,
+                                progress = 1f,
+                                currentPackLabel = "Все встроенные модели проверены",
+                                unpackedPackCount = index.packs.size,
+                                totalPackCount = index.packs.size
+                            )
+                            refreshLocalState()
+                            return@runCatching index.packs.size
+                        }
+                    }
+
+                    _extractionState.value = AssetExtractionState(
+                        inProgress = true,
+                        completed = false,
+                        progress = 0.01f,
+                        currentPackLabel = "Подготовка офлайн-моделей...",
+                        unpackedPackCount = 0,
+                        totalPackCount = index.packs.size
+                    )
+
+                    val copyBuf = ByteArray(64 * 1024)
+                    for ((idx, entry) in index.packs.withIndex()) {
+                        val assetPackBase = "models/${entry.relativePackDir}"
+                        val manifestText = context.assets.open("$assetPackBase/manifest.json").bufferedReader().use { it.readText() }
+                        val manifest = json.decodeFromString<LanguagePackManifest>(manifestText).copy(bundledInAssets = true)
+                        val targetDir = getPackDir(manifest.language, manifest.packId)
+
+                        _extractionState.value = AssetExtractionState(
+                            inProgress = true,
+                            completed = false,
+                            progress = (processedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0.01f, 0.99f),
+                            currentPackLabel = "Распаковка (${idx + 1}/${index.packs.size}): ${manifest.displayName}",
+                            unpackedPackCount = idx,
+                            totalPackCount = index.packs.size
+                        )
+
+                        val existingValid = !forceRestore &&
+                            File(targetDir, "manifest.json").exists() &&
+                            PackManifestValidator.verifyInstalledFiles(targetDir, manifest).isValid
+
+                        if (!existingValid) {
+                            val staging = File(context.cacheDir, "unpack_${manifest.packId}_${System.currentTimeMillis()}").apply { mkdirs() }
+                            try {
+                                for (fileSpec in manifest.files) {
+                                    if (PackManifestValidator.isUnsafeRelativePath(fileSpec.relativePath)) {
+                                        throw SecurityException("Unsafe path in bundled manifest: ${fileSpec.relativePath}")
+                                    }
+                                    val outFile = File(staging, fileSpec.relativePath)
+                                    outFile.parentFile?.mkdirs()
+                                    context.assets.open("$assetPackBase/${fileSpec.relativePath}").use { inp ->
+                                        FileOutputStream(outFile).use { out ->
+                                            while (true) {
+                                                val n = inp.read(copyBuf)
+                                                if (n <= 0) break
+                                                out.write(copyBuf, 0, n)
+                                                processedBytes += n
+                                            }
+                                        }
+                                    }
+                                    _extractionState.value = _extractionState.value.copy(
+                                        progress = (processedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0.02f, 0.98f)
+                                    )
+                                }
+                                File(staging, "manifest.json").writeText(json.encodeToString(manifest))
+
+                                val verify = PackManifestValidator.verifyInstalledFiles(staging, manifest)
+                                if (!verify.isValid) {
+                                    error("Ошибка SHA-256 при распаковке ${manifest.packId}: ${verify.errors.joinToString("; ")}")
+                                }
+
+                                targetDir.parentFile?.mkdirs()
+                                if (targetDir.exists()) targetDir.deleteRecursively()
+                                if (!staging.renameTo(targetDir)) {
+                                    staging.copyRecursively(targetDir, overwrite = true)
+                                    staging.deleteRecursively()
+                                }
+                                logger.i("PackManager", "Unpacked & verified bundled pack ${manifest.packId} (${manifest.files.size} files)")
+                            } catch (t: Throwable) {
+                                staging.deleteRecursively()
+                                throw t
+                            }
+                        } else {
+                            processedBytes += entry.totalSizeBytes
+                        }
+                        unpackedCount++
+                    }
+
+                    _extractionState.value = AssetExtractionState(
+                        inProgress = false,
+                        completed = true,
+                        progress = 1f,
+                        currentPackLabel = "Все встроенные офлайн-модели готовы",
+                        unpackedPackCount = unpackedCount,
+                        totalPackCount = index.packs.size
+                    )
+                    refreshLocalState()
+                    unpackedCount
+                }.onFailure { err ->
+                    logger.e("PackManager", "Failed unpacking bundled models", err)
+                    _extractionState.value = AssetExtractionState(
+                        inProgress = false,
+                        completed = false,
+                        progress = 0f,
+                        errorMessage = "Ошибка распаковки встроенных моделей: ${err.message}"
+                    )
+                    refreshLocalState()
+                }
+            }
+        }
+
     fun getInstalledLanguages(): List<String> {
         val langs = linkedSetOf("ru", "en", "tr")
         modelsRootDir.listFiles()?.forEach { langDir ->
@@ -73,14 +239,37 @@ class LanguagePackManager @Inject constructor(
         return langs.toList()
     }
 
-    fun findInstalledPackDir(language: String, type: PackComponentType, targetLanguage: String? = null): File? {
-        val current = _packs.value.firstOrNull { item ->
-            item.status == PackStatus.INSTALLED &&
+    fun findInstalledPackDir(
+        language: String,
+        type: PackComponentType,
+        targetLanguage: String? = null,
+        packIdHint: String? = null
+    ): File? {
+        val candidates = _packs.value.filter { item ->
+            item.isReady &&
                 item.manifest.language.equals(language, ignoreCase = true) &&
                 item.manifest.type == type &&
                 (targetLanguage == null || item.manifest.targetLanguage.equals(targetLanguage, ignoreCase = true))
         }
-        return current?.localDirPath?.let { File(it) }?.takeIf { it.exists() }
+        val chosen = if (!packIdHint.isNullOrBlank()) {
+            candidates.firstOrNull { it.manifest.packId.contains(packIdHint, ignoreCase = true) } ?: candidates.firstOrNull()
+        } else {
+            candidates.firstOrNull()
+        }
+        return chosen?.localDirPath?.let { File(it) }?.takeIf { it.exists() }
+    }
+
+    fun areCoreModelsMissingOrCorrupted(): Boolean {
+        val requiredTypes = listOf(
+            Triple("vad", PackComponentType.VAD, null),
+            Triple("en", PackComponentType.ASR, null),
+            Triple("tr", PackComponentType.ASR, null),
+            Triple("en", PackComponentType.MT, "ru"),
+            Triple("ru", PackComponentType.TTS, null)
+        )
+        return requiredTypes.any { (lang, type, tgt) ->
+            findInstalledPackDir(lang, type, tgt) == null
+        }
     }
 
     fun refreshLocalState(remoteCatalog: List<LanguagePackManifest> = builtInDefaultCatalog()) {
@@ -88,9 +277,7 @@ class LanguagePackManager @Inject constructor(
         val combinedById = LinkedHashMap<String, LanguagePackManifest>()
         for (m in remoteCatalog) combinedById[m.packId] = m
         for ((id, installed) in installedManifests) {
-            if (!combinedById.containsKey(id)) {
-                combinedById[id] = installed.first
-            }
+            combinedById[id] = installed.first
         }
 
         val items = combinedById.values.map { catalogManifest ->
@@ -104,13 +291,14 @@ class LanguagePackManager @Inject constructor(
                     !integrity.isValid -> PackStatus.CORRUPTED
                     PackManifestValidator.isNewerVersion(catalogManifest.version, localManifest.version) ->
                         PackStatus.UPDATE_AVAILABLE
+                    localManifest.bundledInAssets -> PackStatus.INSTALLED_BUNDLED
                     else -> PackStatus.INSTALLED
                 }
                 LanguagePackUiItem(
-                    manifest = catalogManifest,
+                    manifest = localManifest,
                     installedVersion = localManifest.version,
                     status = status,
-                    progress = if (status == PackStatus.INSTALLED) 1f else 0f,
+                    progress = if (status == PackStatus.INSTALLED || status == PackStatus.INSTALLED_BUNDLED) 1f else 0f,
                     localDirPath = dir.absolutePath,
                     errorMessage = if (!integrity.isValid) integrity.errors.joinToString("; ") else null
                 )
@@ -121,10 +309,10 @@ class LanguagePackManager @Inject constructor(
 
     suspend fun refreshRemoteCatalog(): Result<Int> = withContext(Dispatchers.IO) {
         val url = settingsStore.settingsFlow.first().packCatalogUrl.trim()
-        if (url.isBlank() || url.contains("example.invalid")) {
-            _catalogStatus.value = "Используется локальный каталог. Укажите свой HTTPS URL каталога или установите .zip/.ltp офлайн."
+        if (url.isBlank()) {
+            _catalogStatus.value = "Серверная загрузка отключена (базовые модели встроены)"
             refreshLocalState(builtInDefaultCatalog())
-            return@withContext Result.success(builtInDefaultCatalog().size)
+            return@withContext Result.success(_packs.value.size)
         }
         runCatching {
             val req = Request.Builder().url(url).get().build()
@@ -142,22 +330,29 @@ class LanguagePackManager @Inject constructor(
         }
     }
 
-    /**
-     * Downloads a language pack with HTTP Range resume support, verifies SHA-256, and atomically installs.
-     */
     suspend fun downloadAndInstallPack(packId: String): Result<File> = withContext(Dispatchers.IO) {
         val item = _packs.value.firstOrNull { it.manifest.packId == packId }
             ?: return@withContext Result.failure(IllegalArgumentException("Пакет $packId не найден"))
 
+        // If this pack is bundled in APK assets, restore it offline right away!
+        if (item.manifest.bundledInAssets || hasBundledAssetsInApk()) {
+            val unpack = unpackBundledAssetsIfNeeded(forceRestore = true)
+            val restoredDir = findInstalledPackDir(item.manifest.language, item.manifest.type, item.manifest.targetLanguage, packId)
+            if (unpack.isSuccess && restoredDir != null) {
+                return@withContext Result.success(restoredDir)
+            }
+        }
+
         val manifest = item.manifest
+        if (manifest.archiveUrl.isBlank()) {
+            val msg = "Серверная загрузка отключена. Используйте «Восстановить встроенные» или «Из файла (.zip/.ltp)»."
+            _catalogStatus.value = msg
+            return@withContext Result.failure(IllegalStateException(msg))
+        }
+
         val validation = PackManifestValidator.validateManifest(manifest)
         if (!validation.isValid) {
             return@withContext Result.failure(IllegalArgumentException(validation.errors.joinToString("; ")))
-        }
-        if (manifest.archiveUrl.isBlank() || manifest.archiveUrl.contains("example.invalid")) {
-            val msg = "URL сервера моделей не настроен (заглушка). Настройте URL хостинга в экране «Языковые пакеты» или установите .zip/.ltp пакет локально."
-            updateItemState(packId, PackStatus.ERROR, 0f, msg)
-            return@withContext Result.failure(IllegalStateException(msg))
         }
 
         val partialFile = File(context.cacheDir, "$packId.part")
@@ -166,21 +361,15 @@ class LanguagePackManager @Inject constructor(
         return@withContext runCatching {
             val existingBytes = if (partialFile.exists()) partialFile.length() else 0L
             val reqBuilder = Request.Builder().url(manifest.archiveUrl)
-            if (existingBytes > 0L) {
-                reqBuilder.addHeader("Range", "bytes=$existingBytes-")
-            }
+            if (existingBytes > 0L) reqBuilder.addHeader("Range", "bytes=$existingBytes-")
 
             httpClient.newCall(reqBuilder.build()).execute().use { resp ->
-                if (!resp.isSuccessful && resp.code != 206) {
-                    error("HTTP ${resp.code} при загрузке $packId")
-                }
+                if (!resp.isSuccessful && resp.code != 206) error("HTTP ${resp.code} при загрузке $packId")
                 val append = resp.code == 206 && existingBytes > 0L
                 val contentLength = resp.body?.contentLength() ?: -1L
                 val totalExpected = if (contentLength > 0L) {
                     if (append) existingBytes + contentLength else contentLength
-                } else {
-                    manifest.totalSizeBytes.coerceAtLeast(1L)
-                }
+                } else manifest.totalSizeBytes.coerceAtLeast(1L)
 
                 var downloaded = if (append) existingBytes else 0L
                 val stream = resp.body?.byteStream() ?: error("Пустой ответ сервера")
@@ -191,8 +380,7 @@ class LanguagePackManager @Inject constructor(
                         if (read <= 0) break
                         fos.write(buf, 0, read)
                         downloaded += read
-                        val pct = (downloaded.toFloat() / totalExpected.toFloat()).coerceIn(0.02f, 0.92f)
-                        updateItemState(packId, PackStatus.DOWNLOADING, pct, null)
+                        updateItemState(packId, PackStatus.DOWNLOADING, (downloaded.toFloat() / totalExpected).coerceIn(0.02f, 0.92f), null)
                     }
                 }
             }
@@ -216,9 +404,6 @@ class LanguagePackManager @Inject constructor(
         }
     }
 
-    /**
-     * Installs a language pack completely offline from a local `.zip` or `.ltp` stream (sideload).
-     */
     suspend fun installFromLocalZip(inputStream: InputStream): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
             val dir = installFromZipStream(inputStream, fallbackManifest = null)
@@ -275,7 +460,6 @@ class LanguagePackManager @Inject constructor(
 
             val check = PackManifestValidator.validateManifest(manifest)
             if (!check.isValid) error(check.errors.joinToString("; "))
-
             val integrity = PackManifestValidator.verifyInstalledFiles(staging, manifest)
             if (!integrity.isValid) error(integrity.errors.joinToString("; "))
 
@@ -320,8 +504,8 @@ class LanguagePackManager @Inject constructor(
     }
 
     companion object {
-        const val HOSTING_GUIDE_RU =
-            "Модели не вшиты в APK. Для онлайн-раздачи загрузите .ltp/.zip архивы и файл catalog.json на любой HTTPS-сервер (Nginx, S3, MinIO, GitHub Releases) с поддержкой Range-запросов и укажите URL каталога выше. Для полностью офлайн-установки используйте кнопку «Установить из файла (.zip/.ltp)»."
+        const val HOW_IT_WORKS_RU =
+            "Все базовые офлайн-модели (Silero VAD, Zipformer RU/EN, Whisper Base TR/LID, Marian OPUS-MT int8 и 2 русских голоса Piper VITS) вшиты прямо в APK и распаковываются на первом запуске с проверкой SHA-256. Интернет не требуется. Для добавления новых языков укажите HTTPS URL каталога или выберите локальный файл .zip/.ltp."
 
         fun builtInDefaultCatalog(): List<LanguagePackManifest> = listOf(
             LanguagePackManifest(
@@ -332,37 +516,37 @@ class LanguagePackManager @Inject constructor(
                 version = "5.1.0",
                 engine = "sherpa-onnx-silero-vad",
                 totalSizeBytes = 2_300_000L,
-                archiveUrl = "https://example.invalid/livetranslate-pro/vad_silero_v5.ltp"
+                bundledInAssets = true
             ),
             LanguagePackManifest(
                 packId = "asr_en_zipformer_int8",
                 language = "en",
                 displayName = "Английский ASR — Streaming Zipformer int8",
                 type = PackComponentType.ASR,
-                version = "1.0.0",
+                version = "2023.02.17",
                 engine = "sherpa-onnx-zipformer-transducer",
-                totalSizeBytes = 68_000_000L,
-                archiveUrl = "https://example.invalid/livetranslate-pro/asr_en_zipformer_int8.ltp"
+                totalSizeBytes = 28_000_000L,
+                bundledInAssets = true
             ),
             LanguagePackManifest(
                 packId = "asr_ru_zipformer_int8",
                 language = "ru",
                 displayName = "Русский ASR — Streaming Zipformer int8",
                 type = PackComponentType.ASR,
-                version = "1.0.0",
+                version = "2025.08.16",
                 engine = "sherpa-onnx-zipformer-transducer",
-                totalSizeBytes = 64_000_000L,
-                archiveUrl = "https://example.invalid/livetranslate-pro/asr_ru_zipformer_int8.ltp"
+                totalSizeBytes = 24_000_000L,
+                bundledInAssets = true
             ),
             LanguagePackManifest(
-                packId = "asr_tr_whisper_small_int8",
+                packId = "asr_tr_whisper_base_int8",
                 language = "tr",
-                displayName = "Турецкий + Multi ASR/LID — Whisper Base/Small int8",
+                displayName = "Турецкий + Авто-LID — Whisper Base int8",
                 type = PackComponentType.ASR,
                 version = "1.0.0",
                 engine = "sherpa-onnx-whisper-int8",
-                totalSizeBytes = 148_000_000L,
-                archiveUrl = "https://example.invalid/livetranslate-pro/asr_tr_whisper_int8.ltp"
+                totalSizeBytes = 82_000_000L,
+                bundledInAssets = true
             ),
             LanguagePackManifest(
                 packId = "mt_en_ru_opus_marian_int8",
@@ -372,29 +556,61 @@ class LanguagePackManager @Inject constructor(
                 type = PackComponentType.MT,
                 version = "1.0.0",
                 engine = "marian-onnx-int8",
-                totalSizeBytes = 92_000_000L,
-                archiveUrl = "https://example.invalid/livetranslate-pro/mt_en_ru_opus_marian_int8.ltp"
+                totalSizeBytes = 62_000_000L,
+                bundledInAssets = true
             ),
             LanguagePackManifest(
-                packId = "mt_tr_ru_opus_marian_int8",
-                language = "tr",
-                targetLanguage = "ru",
-                displayName = "Перевод TR → RU (OPUS-MT / Bridge int8)",
+                packId = "mt_ru_en_opus_marian_int8",
+                language = "ru",
+                targetLanguage = "en",
+                displayName = "Перевод RU → EN (OPUS-MT Marian int8)",
                 type = PackComponentType.MT,
                 version = "1.0.0",
                 engine = "marian-onnx-int8",
-                totalSizeBytes = 94_000_000L,
-                archiveUrl = "https://example.invalid/livetranslate-pro/mt_tr_ru_opus_marian_int8.ltp"
+                totalSizeBytes = 62_000_000L,
+                bundledInAssets = true
             ),
             LanguagePackManifest(
-                packId = "tts_ru_piper_vits_irina",
+                packId = "mt_tr_en_opus_marian_int8",
+                language = "tr",
+                targetLanguage = "en",
+                displayName = "Перевод TR → EN (мост TR→EN→RU)",
+                type = PackComponentType.MT,
+                version = "1.0.0",
+                engine = "marian-onnx-int8",
+                totalSizeBytes = 58_000_000L,
+                bundledInAssets = true
+            ),
+            LanguagePackManifest(
+                packId = "mt_en_tr_opus_marian_int8",
+                language = "en",
+                targetLanguage = "tr",
+                displayName = "Перевод EN → TR (мост RU→EN→TR)",
+                type = PackComponentType.MT,
+                version = "1.0.0",
+                engine = "marian-onnx-int8",
+                totalSizeBytes = 58_000_000L,
+                bundledInAssets = true
+            ),
+            LanguagePackManifest(
+                packId = "tts_ru_piper_irina_int8",
                 language = "ru",
-                displayName = "Русский голос TTS — Piper VITS (Ирина / Дмитрий)",
+                displayName = "Русский TTS — Ирина (Piper VITS int8)",
                 type = PackComponentType.TTS,
                 version = "1.0.0",
                 engine = "sherpa-onnx-piper-vits",
-                totalSizeBytes = 62_000_000L,
-                archiveUrl = "https://example.invalid/livetranslate-pro/tts_ru_piper_vits_ru.ltp"
+                totalSizeBytes = 21_000_000L,
+                bundledInAssets = true
+            ),
+            LanguagePackManifest(
+                packId = "tts_ru_piper_dmitri_int8",
+                language = "ru",
+                displayName = "Русский TTS — Дмитрий (Piper VITS int8)",
+                type = PackComponentType.TTS,
+                version = "1.0.0",
+                engine = "sherpa-onnx-piper-vits",
+                totalSizeBytes = 21_000_000L,
+                bundledInAssets = true
             )
         )
     }

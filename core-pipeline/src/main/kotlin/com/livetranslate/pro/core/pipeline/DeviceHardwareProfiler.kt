@@ -4,6 +4,7 @@ import android.app.ActivityManager
 import android.content.Context
 import android.os.Build
 import com.livetranslate.pro.core.asr.Recognizer
+import com.livetranslate.pro.core.audio.AudioRouter
 import com.livetranslate.pro.core.common.datastore.AppSettingsStore
 import com.livetranslate.pro.core.common.logging.AppLogger
 import com.livetranslate.pro.core.common.model.DeviceProfile
@@ -25,6 +26,7 @@ import javax.inject.Singleton
 class DeviceHardwareProfiler @Inject constructor(
     @ApplicationContext private val context: Context,
     private val settingsStore: AppSettingsStore,
+    private val audioRouter: AudioRouter,
     private val recognizer: Recognizer,
     private val translator: Translator,
     private val synthesizer: Synthesizer,
@@ -67,7 +69,8 @@ class DeviceHardwareProfiler @Inject constructor(
             performanceCores = perfCores,
             totalRamMb = ramMb,
             recommendedThreads = recThreads,
-            useNnapi = false
+            useNnapi = false,
+            unprocessedAudioSupported = audioRouter.isUnprocessedSupported()
         )
     }
 

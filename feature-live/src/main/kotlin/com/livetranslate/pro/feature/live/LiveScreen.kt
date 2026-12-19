@@ -310,6 +310,56 @@ fun LiveScreen(
                             .height(44.dp)
                     )
 
+                    // Live Mic Level (dBFS), VAD Indicator (Речь / Тишина), Audio Source & Input Device
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        val vadColor = if (state.vadSpeechActive) LtpColors.EmeraldOk else MaterialTheme.colorScheme.onSurfaceVariant
+                        Surface(
+                            color = vadColor.copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            Text(
+                                text = if (state.vadSpeechActive) "VAD: Речь" else "VAD: Тишина",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = vadColor,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                maxLines = 1
+                            )
+                        }
+                        Text(
+                            text = "Уровень: ${state.micLevelDbfs.toInt()} дБFS • ${state.activeInputSourceLabel}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Text(
+                        text = "Вход: ${state.audioDevice.activeInputDeviceLabel}  •  Выход: ${state.audioDevice.activeOutputSummary}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+
+                    if (state.zeroMicLevelWarning && state.isRunning && !state.isPaused) {
+                        Surface(
+                            color = LtpColors.CrimsonAlert.copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "Внимание: уровень микрофона равен 0. Проверьте, не занят ли микрофон другим приложением, или переключите источник записи на MIC в Настройках.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = LtpColors.CrimsonAlert,
+                                modifier = Modifier.padding(10.dp)
+                            )
+                        }
+                    }
+
                     if (!state.statusBanner.isNullOrBlank()) {
                         Text(
                             text = state.statusBanner!!,
@@ -325,6 +375,11 @@ fun LiveScreen(
                             style = MaterialTheme.typography.bodyMedium,
                             color = LtpColors.CrimsonAlert
                         )
+                    }
+                    if (state.missingModelsWarning) {
+                        TextButton(onClick = viewModel::restoreBundledModels) {
+                            Text("Восстановить встроенные модели из APK", color = LtpColors.CyanAccent)
+                        }
                     }
                 }
             }
@@ -659,6 +714,7 @@ private fun TelemetryPill(
 
 private fun phaseLabelRu(phase: PipelinePhase): String = when (phase) {
     PipelinePhase.IDLE -> "Готов к постоянному переводу"
+    PipelinePhase.EXTRACTING_MODELS -> "Распаковка встроенных офлайн-моделей..."
     PipelinePhase.WARMING_UP -> "Прогрев офлайн-моделей..."
     PipelinePhase.LISTENING -> "Слушаю речь..."
     PipelinePhase.TRANSLATING -> "Перевожу фразу..."

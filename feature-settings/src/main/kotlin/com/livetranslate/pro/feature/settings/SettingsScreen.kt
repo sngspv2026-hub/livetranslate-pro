@@ -114,19 +114,29 @@ fun SettingsScreen(
                 FilterChip(selected = s.outputMode == AudioOutputMode.SPEAKER_ONLY, onClick = { viewModel.update { it.copy(outputMode = AudioOutputMode.SPEAKER_ONLY) } }, label = { Text("Динамик") })
                 FilterChip(selected = s.outputMode == AudioOutputMode.HEADSET_AND_SPEAKER, onClick = { viewModel.update { it.copy(outputMode = AudioOutputMode.HEADSET_AND_SPEAKER) } }, label = { Text("Оба") })
             }
-            Text("Источник микрофона:", style = MaterialTheme.typography.labelLarge)
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                FilterChip(selected = s.inputSourceMode == AudioInputSourceMode.VOICE_COMMUNICATION, onClick = { viewModel.update { it.copy(inputSourceMode = AudioInputSourceMode.VOICE_COMMUNICATION) } }, label = { Text("VOICE_COMM (AEC)") })
+            Text("Источник микрофона (для дальнего поля лучше VOICE_RECOGNITION или MIC):", style = MaterialTheme.typography.labelLarge)
+            Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FilterChip(selected = s.inputSourceMode == AudioInputSourceMode.VOICE_RECOGNITION, onClick = { viewModel.update { it.copy(inputSourceMode = AudioInputSourceMode.VOICE_RECOGNITION) } }, label = { Text("VOICE_RECOG") })
+                FilterChip(selected = s.inputSourceMode == AudioInputSourceMode.MIC, onClick = { viewModel.update { it.copy(inputSourceMode = AudioInputSourceMode.MIC) } }, label = { Text("MIC") })
                 FilterChip(selected = s.inputSourceMode == AudioInputSourceMode.UNPROCESSED, onClick = { viewModel.update { it.copy(inputSourceMode = AudioInputSourceMode.UNPROCESSED) } }, label = { Text("UNPROCESSED") })
+                FilterChip(selected = s.inputSourceMode == AudioInputSourceMode.VOICE_COMMUNICATION, onClick = { viewModel.update { it.copy(inputSourceMode = AudioInputSourceMode.VOICE_COMMUNICATION) } }, label = { Text("VOICE_COMM") })
             }
-            Text("Чувствительность Silero VAD: ${"%.2f".format(s.vadSensitivity)}", style = MaterialTheme.typography.bodyMedium)
-            Slider(value = s.vadSensitivity, onValueChange = { v -> viewModel.update { it.copy(vadSensitivity = v) } }, valueRange = 0.2f..0.85f)
+            ToggleRow("Программное усиление микрофона (AGC к −5 дБFS)", s.autoGainControl) { v ->
+                viewModel.update { it.copy(autoGainControl = v) }
+            }
+            Text("Чувствительность микрофона: ${"%.1f".format(s.micSensitivityGain)}x", style = MaterialTheme.typography.bodyMedium)
+            Slider(value = s.micSensitivityGain, onValueChange = { v -> viewModel.update { it.copy(micSensitivityGain = v) } }, valueRange = 0.5f..3.5f)
+            Text("Порог Silero VAD (ниже = чувствительнее): ${"%.2f".format(s.vadSensitivity)}", style = MaterialTheme.typography.bodyMedium)
+            Slider(value = s.vadSensitivity, onValueChange = { v -> viewModel.update { it.copy(vadSensitivity = v) } }, valueRange = 0.15f..0.80f)
             Text("Пауза VAD для отправки фразы: ${s.vadSilencePauseMs} мс", style = MaterialTheme.typography.bodyMedium)
             Slider(
                 value = s.vadSilencePauseMs.toFloat(),
                 onValueChange = { v -> viewModel.update { it.copy(vadSilencePauseMs = v.toInt()) } },
-                valueRange = 300f..600f
+                valueRange = 250f..600f
             )
+            ToggleRow("Пропускать перевод/озвучку русской речи", s.skipWhenSourceIsRussian) { v ->
+                viewModel.update { it.copy(skipWhenSourceIsRussian = v) }
+            }
             ToggleRow("Приглушать другой звук (Audio Ducking)", s.duckOtherAudio) { v ->
                 viewModel.update { it.copy(duckOtherAudio = v) }
             }

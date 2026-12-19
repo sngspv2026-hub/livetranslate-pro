@@ -26,7 +26,7 @@ dependencies {
     api(project(":core-common"))
     api(project(":core-audio"))
     api(project(":core-packs"))
-    implementation("com.k2fsa:sherpa-onnx:2.0.4")
+    implementation("com.k2fsa:sherpa-onnx:1.12.40")
     implementation(libs.androidx.core.ktx)
     implementation(libs.hilt.android)
     ksp(libs.hilt.compiler)
