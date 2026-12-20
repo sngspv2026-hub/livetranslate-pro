@@ -257,10 +257,38 @@ def monitor_and_download(client: GitHubClient, owner: str, target_sha: str) -> N
 
 
 def main() -> int:
+    skip_download = "--skip-download" in sys.argv
     token = load_token()
     client = GitHubClient(token)
     owner = ensure_repo(client)
     sha = push_all_changed_files(client, owner)
+    if skip_download:
+        # Wait only for CI success (APK published to GitHub Release)
+        print("[GitHub Actions] Locating workflow run...")
+        run_id = None
+        for _ in range(25):
+            runs = client.request("GET", f"/repos/{owner}/{REPO_NAME}/actions/runs?per_page=5").get("workflow_runs", [])
+            for r in runs:
+                if r.get("head_sha") == sha:
+                    run_id = r["id"]
+                    break
+            if run_id is not None:
+                break
+            time.sleep(5)
+        if run_id is None:
+            raise RuntimeError("Could not find workflow run")
+        print(f"[GitHub Actions] Monitoring run {run_id}: https://github.com/{owner}/{REPO_NAME}/actions/runs/{run_id}")
+        while True:
+            run = client.request("GET", f"/repos/{owner}/{REPO_NAME}/actions/runs/{run_id}")
+            st, conc = run.get("status"), run.get("conclusion")
+            print(f"  status={st}, conclusion={conc}")
+            if st == "completed":
+                if conc != "success":
+                    print_failed_logs(client, owner, run_id)
+                    raise RuntimeError(f"Workflow run {run_id} failed: {conc}")
+                print(f"=== CI SUCCEEDED! Direct Release: https://github.com/{owner}/{REPO_NAME}/releases/tag/v2.0.1 ===")
+                return 0
+            time.sleep(15)
     monitor_and_download(client, owner, sha)
     return 0
 

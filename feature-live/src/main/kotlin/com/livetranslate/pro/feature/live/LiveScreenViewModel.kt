@@ -41,7 +41,11 @@ class LiveScreenViewModel @Inject constructor(
     fun availableSourceLanguages(): List<String> =
         listOf("auto") + packManager.getInstalledLanguages()
 
+    fun availableTargetLanguages(): List<String> =
+        packManager.getInstalledLanguages()
+
     fun setSourceLanguage(code: String) = pipeline.setSourceLanguage(code)
+    fun setTargetLanguage(code: String) = pipeline.setTargetLanguage(code)
     fun setOutputMode(mode: AudioOutputMode) = pipeline.setOutputMode(mode)
     fun setVolumeGain(gain: Float) = pipeline.setVolumeGain(gain)
     fun togglePause() = pipeline.togglePause()

@@ -119,6 +119,7 @@ fun LiveScreen(
     var showSearch by remember { mutableStateOf(false) }
     var showVolumeDialog by remember { mutableStateOf(false) }
     var showLangMenu by remember { mutableStateOf(false) }
+    var showTargetLangMenu by remember { mutableStateOf(false) }
     var showOutputMenu by remember { mutableStateOf(false) }
     var blackScreenDimmer by remember { mutableStateOf(false) }
     var glossaryQuickAddTarget by remember { mutableStateOf<SubtitleSegment?>(null) }
@@ -159,35 +160,61 @@ fun LiveScreen(
                 .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // 1. Top Instrument Telemetry Bar
+            // 1. Top Instrument Telemetry Bar (Source -> Target + Audio Output)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // Source Language Selector (Auto / RU / EN / TR / installed)
-                Box {
-                    FilterChip(
-                        selected = true,
-                        onClick = { showLangMenu = true },
-                        label = {
-                            val label = if (state.sourceLanguageSetting == "auto") {
-                                "Авто (${state.detectedLanguage.uppercase()}) → RU"
-                            } else {
-                                "${state.sourceLanguageSetting.uppercase()} → ${state.targetLanguage.uppercase()}"
-                            }
-                            Text(label, style = MaterialTheme.typography.labelLarge)
-                        }
-                    )
-                    DropdownMenu(expanded = showLangMenu, onDismissRequest = { showLangMenu = false }) {
-                        viewModel.availableSourceLanguages().forEach { code ->
-                            DropdownMenuItem(
-                                text = { Text(SupportedLanguages.displayName(code, settings.uiLanguage)) },
-                                onClick = {
-                                    viewModel.setSourceLanguage(code)
-                                    showLangMenu = false
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    // Source Language Selector (Auto / EN / TR / RU)
+                    Box {
+                        FilterChip(
+                            selected = true,
+                            onClick = { showLangMenu = true },
+                            label = {
+                                val label = if (state.sourceLanguageSetting == "auto") {
+                                    "Авто (${state.detectedLanguage.uppercase()})"
+                                } else {
+                                    state.sourceLanguageSetting.uppercase()
                                 }
-                            )
+                                Text(label, style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                            }
+                        )
+                        DropdownMenu(expanded = showLangMenu, onDismissRequest = { showLangMenu = false }) {
+                            viewModel.availableSourceLanguages().forEach { code ->
+                                DropdownMenuItem(
+                                    text = { Text(SupportedLanguages.displayName(code, settings.uiLanguage)) },
+                                    onClick = {
+                                        viewModel.setSourceLanguage(code)
+                                        showLangMenu = false
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    Text("→", style = MaterialTheme.typography.labelLarge, color = LtpColors.CyanAccent)
+
+                    // Target Language Selector (RU / EN / TR)
+                    Box {
+                        FilterChip(
+                            selected = true,
+                            onClick = { showTargetLangMenu = true },
+                            label = {
+                                Text(state.targetLanguage.uppercase(), style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                            }
+                        )
+                        DropdownMenu(expanded = showTargetLangMenu, onDismissRequest = { showTargetLangMenu = false }) {
+                            viewModel.availableTargetLanguages().forEach { code ->
+                                DropdownMenuItem(
+                                    text = { Text(SupportedLanguages.displayName(code, settings.uiLanguage)) },
+                                    onClick = {
+                                        viewModel.setTargetLanguage(code)
+                                        showTargetLangMenu = false
+                                    }
+                                )
+                            }
                         }
                     }
                 }
@@ -270,15 +297,15 @@ fun LiveScreen(
             // 2. Central Glowing Continuous Translation Button + Zero-Allocation Live Waveform
             Card(
                 modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(22.dp),
+                shape = RoundedCornerShape(20.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
             ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(vertical = 14.dp, horizontal = 14.dp),
+                        .padding(vertical = 10.dp, horizontal = 12.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     BreathingPowerButton(
                         phase = state.phase,
@@ -307,10 +334,16 @@ fun LiveScreen(
                         isActive = state.isRunning && !state.isPaused,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(44.dp)
+                            .height(32.dp)
                     )
 
                     // Live Mic Level (dBFS), VAD Indicator (Речь / Тишина), Audio Source & Input Device
+                    val shortSrc = when (state.activeInputSourceLabel) {
+                        "VOICE_RECOGNITION" -> "V.RECOG"
+                        "VOICE_COMMUNICATION" -> "V.COMM"
+                        "UNPROCESSED" -> "RAW"
+                        else -> state.activeInputSourceLabel
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -330,11 +363,10 @@ fun LiveScreen(
                             )
                         }
                         Text(
-                            text = "Уровень: ${state.micLevelDbfs.toInt()} дБFS • ${state.activeInputSourceLabel}",
+                            text = "${state.micLevelDbfs.toInt()} дБFS • $shortSrc",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            maxLines = 1
                         )
                     }
                     Text(
@@ -572,11 +604,11 @@ private fun BreathingPowerButton(
         else -> MaterialTheme.colorScheme.outline
     }
 
-    Box(contentAlignment = Alignment.Center, modifier = Modifier.size(128.dp)) {
+    Box(contentAlignment = Alignment.Center, modifier = Modifier.size(104.dp)) {
         // Outer soft glow ring animated strictly on GPU via graphicsLayer
         Box(
             modifier = Modifier
-                .size(118.dp)
+                .size(96.dp)
                 .graphicsLayer {
                     scaleX = pulseScale
                     scaleY = pulseScale
@@ -590,7 +622,7 @@ private fun BreathingPowerButton(
         )
         Box(
             modifier = Modifier
-                .size(96.dp)
+                .size(80.dp)
                 .clip(CircleShape)
                 .background(if (isRunning) ringColor.copy(alpha = 0.18f) else MaterialTheme.colorScheme.surfaceVariant)
                 .border(width = 2.5.dp, color = ringColor, shape = CircleShape)

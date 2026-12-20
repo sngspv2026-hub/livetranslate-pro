@@ -149,7 +149,7 @@ data class AppSettings(
     val targetLanguage: String = "ru",
     val outputMode: AudioOutputMode = AudioOutputMode.HEADSET_ONLY,
     val inputSourceMode: AudioInputSourceMode = AudioInputSourceMode.VOICE_RECOGNITION,
-    val micSensitivityGain: Float = 1.6f,
+    val micSensitivityGain: Float = 1.0f,
     val autoGainControl: Boolean = true,
     val qualityMode: QualityMode = QualityMode.BALANCED,
     val catchUpPolicy: CatchUpPolicy = CatchUpPolicy.SPEED_UP_TTS,

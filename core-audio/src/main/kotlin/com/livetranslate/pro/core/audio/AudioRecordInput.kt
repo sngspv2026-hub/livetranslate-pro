@@ -144,20 +144,26 @@ class AudioRecordInput @Inject constructor(
                         zeroSamplesStreakMs = 0L
                     }
 
-                    // Software AGC targeting -6..-3 dBFS (peak ~0.55) + manual user sensitivity gain
-                    val userGain = manualGainProvider().coerceIn(0.4f, 4.0f)
+                    // Speech-Aware Software AGC:
+                    // Only boosts when actual speech energy is present (rawPeak > 0.025 ~= -32 dBFS).
+                    // During room silence, smoothly decays back toward 1.0x so room hiss is NEVER amplified to -11 dBFS!
+                    val userGain = manualGainProvider().coerceIn(0.4f, 3.5f)
                     val useAgc = agcEnabledProvider()
-                    if (useAgc && rawPeak > 0.004f) {
-                        val targetPeak = 0.55f // ~ -5.2 dBFS
-                        val desired = (targetPeak / rawPeak).coerceIn(0.8f, 6.0f)
-                        // Fast attack on loud sounds, smooth release on quiet far-field speech
-                        val alpha = if (desired < agcGain) 0.35f else 0.06f
-                        agcGain += alpha * (desired - agcGain)
-                    } else if (!useAgc) {
+                    if (useAgc) {
+                        if (rawPeak > 0.025f) {
+                            val targetPeak = 0.45f // ~ -7 dBFS
+                            val desired = (targetPeak / rawPeak).coerceIn(0.8f, 3.0f)
+                            val alpha = if (desired < agcGain) 0.35f else 0.08f
+                            agcGain += alpha * (desired - agcGain)
+                        } else {
+                            // Room silence: gently return AGC gain to 1.0x so noise floor stays quiet & clean for Silero VAD
+                            agcGain += 0.05f * (1.0f - agcGain)
+                        }
+                    } else {
                         agcGain = 1.0f
                     }
 
-                    val totalGain = (agcGain * userGain).coerceIn(0.4f, 10.0f)
+                    val totalGain = (agcGain * userGain).coerceIn(0.4f, 4.5f)
                     var outSumSq = 0.0
                     for (i in 0 until read) {
                         val boosted = floats[i] * totalGain

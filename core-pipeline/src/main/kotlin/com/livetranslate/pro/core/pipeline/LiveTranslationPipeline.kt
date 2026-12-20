@@ -325,6 +325,7 @@ class LiveTranslationPipeline @Inject constructor(
                                     phase = PipelinePhase.LISTENING,
                                     detectedLanguage = "ru",
                                     livePartialSource = "",
+                                    statusBanner = "Распознана русская речь (цель RU). Говорите на EN/TR или смените цель на EN/TR сверху.",
                                     subtitles = (listOf(seg) + cur.subtitles).take(120),
                                     metrics = cur.metrics.copy(vadMs = chunk.vadProcessingMs, asrMs = asrRes.asrLatencyMs, totalMs = seg.latencyMs)
                                 )
@@ -586,6 +587,10 @@ class LiveTranslationPipeline @Inject constructor(
 
     fun setSourceLanguage(langCode: String) {
         scope.launch { settingsStore.updateSettings { it.copy(sourceLanguage = langCode) } }
+    }
+
+    fun setTargetLanguage(langCode: String) {
+        scope.launch { settingsStore.updateSettings { it.copy(targetLanguage = langCode) } }
     }
 
     suspend fun restoreBundledModels() {

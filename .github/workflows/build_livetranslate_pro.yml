@@ -9,6 +9,8 @@ jobs:
   build_and_test:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout
@@ -75,13 +77,13 @@ jobs:
       - name: Build Self-Contained Offline Release APKs (standard + offlineOnly)
         run: |
           ./gradlew :app:assembleStandardRelease :app:assembleOfflineOnlyRelease --no-daemon
-          cp app/build/outputs/apk/standard/release/app-standard-release.apk app/build/outputs/apk/standard/release/LiveTranslatePro-v2.0.0-offline-full.apk
+          cp app/build/outputs/apk/standard/release/app-standard-release.apk app/build/outputs/apk/standard/release/LiveTranslatePro-v2.0.1-offline-full.apk
 
       - name: Verify APK Signatures & offlineOnly Zero-INTERNET Manifest
         run: |
           APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
           AAPT2=$(find "$ANDROID_HOME/build-tools" -name aapt2 | sort -V | tail -n 1)
-          "$APKSIGNER" verify --verbose app/build/outputs/apk/standard/release/LiveTranslatePro-v2.0.0-offline-full.apk
+          "$APKSIGNER" verify --verbose app/build/outputs/apk/standard/release/LiveTranslatePro-v2.0.1-offline-full.apk
           "$APKSIGNER" verify --verbose app/build/outputs/apk/offlineOnly/release/app-offlineOnly-release.apk
           echo "--- Checking offlineOnly APK has NO INTERNET permission ---"
           if "$AAPT2" dump permissions app/build/outputs/apk/offlineOnly/release/app-offlineOnly-release.apk | grep -q "android.permission.INTERNET"; then
@@ -90,13 +92,20 @@ jobs:
           else
             echo "[PASS] offlineOnly APK verified 0 INTERNET permission!"
           fi
-          ls -lh app/build/outputs/apk/standard/release/LiveTranslatePro-v2.0.0-offline-full.apk app/build/outputs/apk/offlineOnly/release/app-offlineOnly-release.apk
+          ls -lh app/build/outputs/apk/standard/release/LiveTranslatePro-v2.0.1-offline-full.apk app/build/outputs/apk/offlineOnly/release/app-offlineOnly-release.apk
+
+      - name: Publish Direct Download GitHub Release (v2.0.1)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete v2.0.1 -y || true
+          gh release create v2.0.1 app/build/outputs/apk/standard/release/LiveTranslatePro-v2.0.1-offline-full.apk --title "LiveTranslate Pro v2.0.1 (100% Offline, All 10 Models Bundled)" --notes "Fixes Speech-Aware AGC, restricts Whisper Auto-LID to RU/EN/TR (no ar->ru error), adds Target Language selector, and compacts Live UI."
 
       - name: Upload Primary Self-Contained Offline APK
         uses: actions/upload-artifact@v4
         with:
           name: livetranslate-pro-full-apk
-          path: app/build/outputs/apk/standard/release/LiveTranslatePro-v2.0.0-offline-full.apk
+          path: app/build/outputs/apk/standard/release/LiveTranslatePro-v2.0.1-offline-full.apk
           retention-days: 30
 
       - name: Upload Air-Gapped offlineOnly APK
