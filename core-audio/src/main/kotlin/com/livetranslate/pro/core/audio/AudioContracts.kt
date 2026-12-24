@@ -2,6 +2,7 @@ package com.livetranslate.pro.core.audio
 
 import com.livetranslate.pro.core.common.model.AudioInputSourceMode
 import com.livetranslate.pro.core.common.model.AudioOutputMode
+import com.livetranslate.pro.core.common.model.MicDevicePreference
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 
@@ -28,6 +29,7 @@ interface AudioInput {
     val waveformBars: StateFlow<FloatArray>
     fun captureStream(
         sourceMode: AudioInputSourceMode,
+        micPreferenceProvider: () -> MicDevicePreference,
         manualGainProvider: () -> Float,
         agcEnabledProvider: () -> Boolean
     ): Flow<AudioFrame>

@@ -18,6 +18,16 @@ enum class AudioInputSourceMode {
 }
 
 @Serializable
+enum class MicDevicePreference {
+    /** Uses phone's built-in mic while playing HD A2DP stereo into Bluetooth headphones (best for room speech, zero SCO crashes). */
+    PHONE_MIC_HD,
+    /** Uses wired headset mic if plugged in, otherwise phone built-in mic. */
+    AUTO_WIRED_OR_PHONE,
+    /** Activates Bluetooth SCO / HFP headset microphone (auto-falls back to phone mic if SCO fails). */
+    HEADSET_SCO_MIC
+}
+
+@Serializable
 enum class QualityMode {
     SPEED,
     BALANCED,
@@ -149,13 +159,14 @@ data class AppSettings(
     val targetLanguage: String = "ru",
     val outputMode: AudioOutputMode = AudioOutputMode.HEADSET_ONLY,
     val inputSourceMode: AudioInputSourceMode = AudioInputSourceMode.VOICE_RECOGNITION,
+    val micDevicePreference: MicDevicePreference = MicDevicePreference.PHONE_MIC_HD,
     val micSensitivityGain: Float = 1.0f,
     val autoGainControl: Boolean = true,
     val qualityMode: QualityMode = QualityMode.BALANCED,
     val catchUpPolicy: CatchUpPolicy = CatchUpPolicy.SPEED_UP_TTS,
     val catchUpThresholdMs: Long = 3000L,
     val vadSensitivity: Float = 0.35f,
-    val vadSilencePauseMs: Int = 400,
+    val vadSilencePauseMs: Int = 550,
     val skipWhenSourceIsRussian: Boolean = true,
     val ttsVoiceId: String = "ru_irina",
     val ttsSpeed: Float = 1.05f,

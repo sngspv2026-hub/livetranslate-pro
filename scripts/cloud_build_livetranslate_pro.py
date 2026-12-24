@@ -286,7 +286,7 @@ def main() -> int:
                 if conc != "success":
                     print_failed_logs(client, owner, run_id)
                     raise RuntimeError(f"Workflow run {run_id} failed: {conc}")
-                print(f"=== CI SUCCEEDED! Direct Release: https://github.com/{owner}/{REPO_NAME}/releases/tag/v2.0.1 ===")
+                print(f"=== CI SUCCEEDED! Direct Release: https://github.com/{owner}/{REPO_NAME}/releases/tag/v2.1.0 ===")
                 return 0
             time.sleep(15)
     monitor_and_download(client, owner, sha)

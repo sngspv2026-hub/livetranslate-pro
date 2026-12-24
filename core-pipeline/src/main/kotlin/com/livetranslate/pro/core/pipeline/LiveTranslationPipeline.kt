@@ -87,6 +87,7 @@ class LiveTranslationPipeline @Inject constructor(
             settingsStore.settingsFlow.collect { s ->
                 latestSettings = s
                 logger.allowSpeechLogging = s.logSpeechContent
+                audioRouter.setMicDevicePreference(s.micDevicePreference)
                 _state.update {
                     it.copy(
                         sourceLanguageSetting = s.sourceLanguage,
@@ -207,7 +208,7 @@ class LiveTranslationPipeline @Inject constructor(
                 }
                 vadSegmenter = segmenter
 
-                val vadToAsrChannel = Channel<VadSpeechChunk>(capacity = 4)
+                val vadToAsrChannel = Channel<VadSpeechChunk>(capacity = 16)
                 val ttsWakeChannel = Channel<Unit>(capacity = Channel.CONFLATED)
                 ttsSignalChannel = ttsWakeChannel
                 catchUpQueue.clear()
@@ -230,6 +231,7 @@ class LiveTranslationPipeline @Inject constructor(
                     var lastTelemetryUiMs = 0L
                     audioInput.captureStream(
                         sourceMode = settings.inputSourceMode,
+                        micPreferenceProvider = { latestSettings.micDevicePreference },
                         manualGainProvider = { latestSettings.micSensitivityGain },
                         agcEnabledProvider = { latestSettings.autoGainControl }
                     ).collect { frame ->
@@ -267,8 +269,12 @@ class LiveTranslationPipeline @Inject constructor(
                         }
 
                         val chunks = segmenter.acceptFrame(frame.pcmFloat)
-                        for (chunk in chunks) {
-                            vadToAsrChannel.trySend(chunk)
+                        if (chunks.isNotEmpty()) {
+                            // Reset live streaming preview synchronously ONLY when VAD cuts a phrase (never mid-next-phrase!)
+                            recognizer.resetStream()
+                            for (chunk in chunks) {
+                                vadToAsrChannel.trySend(chunk)
+                            }
                         }
                     }
                 }
@@ -330,7 +336,6 @@ class LiveTranslationPipeline @Inject constructor(
                                     metrics = cur.metrics.copy(vadMs = chunk.vadProcessingMs, asrMs = asrRes.asrLatencyMs, totalMs = seg.latencyMs)
                                 )
                             }
-                            recognizer.resetStream()
                             continue
                         }
 
@@ -423,7 +428,6 @@ class LiveTranslationPipeline @Inject constructor(
                                 )
                             }
                         }
-                        recognizer.resetStream()
                     }
                 }
 

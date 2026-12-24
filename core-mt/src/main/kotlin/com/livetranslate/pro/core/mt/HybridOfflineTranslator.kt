@@ -92,12 +92,27 @@ class HybridOfflineTranslator @Inject constructor(
             )
         }
 
+        val resolvedTarget = targetLang.lowercase()
+
+        // Fast exact spoken-word conversion for standalone digits (e.g. "20", "30", "10, 20, 30")
+        val numberSpoken = SpokenNumberConverter.translateStandaloneNumbers(cleaned, resolvedTarget)
+        if (numberSpoken != null) {
+            lastBackendLabel = "SpokenNumberConverter (→$resolvedTarget)"
+            return@withContext TranslationResult(
+                sourceText = cleaned,
+                translatedText = numberSpoken,
+                resolvedSourceLang = if (sourceLang.equals(SupportedLanguages.AUTO, ignoreCase = true)) "num" else sourceLang.lowercase(),
+                targetLang = resolvedTarget,
+                latencyMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L),
+                engineName = lastBackendLabel
+            )
+        }
+
         val resolvedSource = if (sourceLang.equals(SupportedLanguages.AUTO, ignoreCase = true)) {
             detectLanguageOffline(cleaned)
         } else {
             sourceLang.lowercase()
         }
-        val resolvedTarget = targetLang.lowercase()
 
         if (resolvedSource == resolvedTarget) {
             return@withContext TranslationResult(
@@ -107,6 +122,31 @@ class HybridOfflineTranslator @Inject constructor(
                 targetLang = resolvedTarget,
                 latencyMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L),
                 engineName = "identity ($resolvedSource)"
+            )
+        }
+
+        // Split multi-sentence utterances by [.!?] so Marian OPUS-MT never drops the first sentence of a 2-sentence block!
+        val sentences = cleaned.split(Regex("(?<=[.!?])\\s+")).map { it.trim() }.filter { it.isNotEmpty() }
+        if (sentences.size > 1) {
+            val outParts = ArrayList<String>(sentences.size)
+            val allTerms = ArrayList<String>()
+            var anyPivot = false
+            for (sent in sentences) {
+                val sub = translate(sent, resolvedSource, resolvedTarget, enabledGlossaryDomains, qualityMode)
+                if (sub.errorMessage != null && sub.translatedText.isBlank()) return@withContext sub
+                if (sub.translatedText.isNotBlank()) outParts.add(sub.translatedText)
+                allTerms.addAll(sub.appliedGlossaryTerms)
+                anyPivot = anyPivot || sub.usedPivot
+            }
+            return@withContext TranslationResult(
+                sourceText = cleaned,
+                translatedText = outParts.joinToString(" "),
+                resolvedSourceLang = resolvedSource,
+                targetLang = resolvedTarget,
+                latencyMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L),
+                engineName = lastBackendLabel,
+                usedPivot = anyPivot,
+                appliedGlossaryTerms = allTerms.distinct()
             )
         }
 

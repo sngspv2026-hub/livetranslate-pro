@@ -156,6 +156,8 @@ class SherpaOnnxRecognizer @Inject constructor(
                 return@withContext runCatching {
                     val s = zipRec.createStream()
                     s.acceptWaveform(samples, sampleRate)
+                    // Append 450 ms zero tail-padding so Zipformer lookahead flushes the final 1–2 words cleanly!
+                    s.acceptWaveform(FloatArray((sampleRate * 45) / 100) { 0f }, sampleRate)
                     s.inputFinished()
                     while (zipRec.isReady(s)) zipRec.decode(s)
                     val res = zipRec.getResult(s)
@@ -193,7 +195,7 @@ class SherpaOnnxRecognizer @Inject constructor(
                         val computed = lid.compute(lidStream)
                         lidStream.release()
                         lidMs = ((System.nanoTime() - lidStart) / 1_000_000L).coerceAtLeast(1L)
-                        val cleanLid = normalizeWhisperLangCode(computed)
+                        val cleanLid = WhisperLidFilter.normalizeWhisperLangCode(computed)
                         if (cleanLid.isNotBlank()) detectedLang = cleanLid
                     }
                 }
@@ -205,10 +207,11 @@ class SherpaOnnxRecognizer @Inject constructor(
                 s.release()
 
                 val rawText = res.text.trim()
-                val rawLang = normalizeWhisperLangCode(res.lang).ifBlank { detectedLang }
+                val rawLang = WhisperLidFilter.normalizeWhisperLangCode(res.lang).ifBlank { detectedLang }
 
                 // Filter out Whisper background-noise hallucinations in unsupported scripts (Arabic, CJK, etc.)
-                if (isUnsupportedNoiseHallucination(rawText)) {
+                // while PRESERVING numeric utterances ("20", "30", "100")!
+                if (WhisperLidFilter.isUnsupportedNoiseHallucination(rawText)) {
                     logger.i("SherpaASR", "Dropped non-Latin/non-Cyrillic Whisper noise hallucination (rawLang=$rawLang)")
                     return@withContext AsrResult(
                         text = "",
@@ -221,7 +224,11 @@ class SherpaOnnxRecognizer @Inject constructor(
                 }
 
                 val allowedLangs = packManager.getInstalledLanguages().map { it.lowercase() }.toSet()
-                val finalLang = resolveAllowedLanguage(rawLang, rawText, allowedLangs)
+                val finalLang = if (hint != SupportedLanguages.AUTO && hint in allowedLangs) {
+                    hint
+                } else {
+                    WhisperLidFilter.resolveAllowedLanguage(rawLang, rawText, allowedLangs)
+                }
 
                 AsrResult(
                     text = rawText,
@@ -265,44 +272,6 @@ class SherpaOnnxRecognizer @Inject constructor(
         offlineWhisper = null
         loadedWhisperDir = null
         lidEngine = null
-    }
-
-    private fun normalizeWhisperLangCode(raw: String?): String =
-        raw.orEmpty()
-            .replace("<|", "")
-            .replace("|>", "")
-            .trim()
-            .lowercase()
-
-    private fun isUnsupportedNoiseHallucination(text: String): Boolean {
-        if (text.isBlank()) return true
-        val letters = text.filter { it.isLetter() }
-        if (letters.isEmpty()) return true
-        val supportedScriptCount = letters.count { ch ->
-            ch in 'a'..'z' || ch in 'A'..'Z' ||
-                ch in '\u0400'..'\u04FF' ||
-                ch in "çğışöüÇĞİŞÖÜâîûÂÎÛ"
-        }
-        // If > 40% of letters are Arabic, CJK, Devanagari, etc., treat as Whisper background-noise hallucination
-        return supportedScriptCount.toFloat() / letters.length.toFloat() < 0.6f
-    }
-
-    private fun resolveAllowedLanguage(rawLang: String, text: String, allowedLangs: Set<String>): String {
-        val cyrillic = text.count { it in '\u0400'..'\u04FF' }
-        val turkishDiacritics = text.count { it in "çğışöüÇĞİŞÖÜ" }
-
-        // Script always wins over noisy Whisper LID guesses (e.g., Whisper guessing uk/be/bg/ar on Russian or Turkish)
-        if (cyrillic >= 2) return "ru"
-        if (turkishDiacritics >= 1) return "tr"
-
-        if (rawLang in allowedLangs) return rawLang
-
-        // Map closely related Whisper guesses to our installed languages
-        return when (rawLang) {
-            "uk", "be", "bg", "sr", "kk", "ky", "mn" -> "ru"
-            "az", "uz", "tk" -> "tr"
-            else -> if ("en" in allowedLangs) "en" else allowedLangs.firstOrNull() ?: "en"
-        }
     }
 
     private fun ensureOnlineZipformer(lang: String): OnlineRecognizer? {

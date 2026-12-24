@@ -32,6 +32,7 @@ import com.livetranslate.pro.core.common.model.AppSettings
 import com.livetranslate.pro.core.common.model.AudioInputSourceMode
 import com.livetranslate.pro.core.common.model.AudioOutputMode
 import com.livetranslate.pro.core.common.model.CatchUpPolicy
+import com.livetranslate.pro.core.common.model.MicDevicePreference
 import com.livetranslate.pro.core.common.model.QualityMode
 import com.livetranslate.pro.core.common.model.UiThemeMode
 import com.livetranslate.pro.core.designsystem.LtpColors
@@ -113,6 +114,12 @@ fun SettingsScreen(
                 FilterChip(selected = s.outputMode == AudioOutputMode.HEADSET_ONLY, onClick = { viewModel.update { it.copy(outputMode = AudioOutputMode.HEADSET_ONLY) } }, label = { Text("Только наушники") })
                 FilterChip(selected = s.outputMode == AudioOutputMode.SPEAKER_ONLY, onClick = { viewModel.update { it.copy(outputMode = AudioOutputMode.SPEAKER_ONLY) } }, label = { Text("Динамик") })
                 FilterChip(selected = s.outputMode == AudioOutputMode.HEADSET_AND_SPEAKER, onClick = { viewModel.update { it.copy(outputMode = AudioOutputMode.HEADSET_AND_SPEAKER) } }, label = { Text("Оба") })
+            }
+            Text("Микрофон при Bluetooth-гарнитуре (по умолчанию Телефон HD — без обрывов SCO):", style = MaterialTheme.typography.labelLarge)
+            Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FilterChip(selected = s.micDevicePreference == MicDevicePreference.PHONE_MIC_HD, onClick = { viewModel.update { it.copy(micDevicePreference = MicDevicePreference.PHONE_MIC_HD) } }, label = { Text("Телефон (HD)") })
+                FilterChip(selected = s.micDevicePreference == MicDevicePreference.AUTO_WIRED_OR_PHONE, onClick = { viewModel.update { it.copy(micDevicePreference = MicDevicePreference.AUTO_WIRED_OR_PHONE) } }, label = { Text("Проводн./Тел.") })
+                FilterChip(selected = s.micDevicePreference == MicDevicePreference.HEADSET_SCO_MIC, onClick = { viewModel.update { it.copy(micDevicePreference = MicDevicePreference.HEADSET_SCO_MIC) } }, label = { Text("BT SCO микрофон") })
             }
             Text("Источник микрофона (для дальнего поля лучше VOICE_RECOGNITION или MIC):", style = MaterialTheme.typography.labelLarge)
             Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {

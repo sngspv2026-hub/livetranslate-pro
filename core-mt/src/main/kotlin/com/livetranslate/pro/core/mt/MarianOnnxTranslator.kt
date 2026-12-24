@@ -105,7 +105,10 @@ class MarianOnnxTranslator @Inject constructor(
                         )
                     )
                     val logitsObj = decResult[0].value
-                    val nextId = argmaxLastStep(logitsObj)
+                    val prev1 = generated.lastOrNull()?.toInt() ?: -1
+                    val prev2 = if (generated.size >= 2) generated[generated.size - 2].toInt() else -1
+                    val penalizeRepeatId = if (prev1 == prev2 && prev1 >= 0) prev1 else -1
+                    val nextId = argmaxLastStep(logitsObj, penalizeRepeatId = penalizeRepeatId, unkId = pair.unkId)
                     decResult.close()
                     decTensor.close()
 
@@ -211,7 +214,9 @@ class MarianOnnxTranslator @Inject constructor(
                         ids.add(matched.toLong())
                         pos = end
                     } else {
-                        ids.add(pair.unkId.toLong())
+                        val lc = target[pos].lowercaseChar().toString()
+                        val lcId = pair.tokenToId[lc]
+                        ids.add((lcId ?: pair.unkId).toLong())
                         pos++
                     }
                 }
@@ -224,21 +229,24 @@ class MarianOnnxTranslator @Inject constructor(
     private fun decodeTokens(ids: List<Int>, pair: LoadedMarianPair): String {
         val raw = ids.mapNotNull { id ->
             val tok = pair.idToToken[id] ?: return@mapNotNull null
-            if (id == pair.padId || id == pair.eosId || tok == "<pad>" || tok == "</s>" || tok == "<s>") null else tok
+            if (id == pair.padId || id == pair.eosId || id == pair.unkId || tok == "<pad>" || tok == "</s>" || tok == "<s>" || tok == "<unk>") null else tok
         }.joinToString("")
         return raw.replace('\u2581', ' ').replace(Regex("\\s+"), " ").trim()
     }
 
     @Suppress("UNCHECKED_CAST")
-    private fun argmaxLastStep(logitsObj: Any?): Int {
+    private fun argmaxLastStep(logitsObj: Any?, penalizeRepeatId: Int = -1, unkId: Int = -1): Int {
         val batch = logitsObj as? Array<Array<FloatArray>> ?: return -1
         val seq = batch.firstOrNull() ?: return -1
         val lastLogits = seq.lastOrNull() ?: return -1
         var bestIdx = 0
         var bestVal = Float.NEGATIVE_INFINITY
         for (i in lastLogits.indices) {
-            if (lastLogits[i] > bestVal) {
-                bestVal = lastLogits[i]
+            var score = lastLogits[i]
+            if (i == penalizeRepeatId) score -= 10.0f
+            if (i == unkId) score -= 5.0f
+            if (score > bestVal) {
+                bestVal = score
                 bestIdx = i
             }
         }

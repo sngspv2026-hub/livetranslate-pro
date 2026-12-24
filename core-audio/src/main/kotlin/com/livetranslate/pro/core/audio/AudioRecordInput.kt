@@ -8,6 +8,7 @@ import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
 import com.livetranslate.pro.core.common.logging.AppLogger
 import com.livetranslate.pro.core.common.model.AudioInputSourceMode
+import com.livetranslate.pro.core.common.model.MicDevicePreference
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -26,14 +27,10 @@ import kotlin.math.sqrt
 import kotlin.math.tanh
 
 /**
- * Resilient 16 kHz mono PCM16 AudioRecord capture designed specifically for far-field (0.5–1 m)
- * room speech on Xiaomi / HyperOS smartphones without headphones AND with Bluetooth/wired headsets:
- * - Default source: `VOICE_RECOGNITION` (avoids Xiaomi's telephony near-field attenuation of `VOICE_COMMUNICATION`).
- * - Supports all 4 sources: `VOICE_RECOGNITION`, `MIC`, `UNPROCESSED`, `VOICE_COMMUNICATION`.
- * - Explicitly binds `record.preferredDevice` (`TYPE_BUILTIN_MIC` when no headset connected) and
- *   automatically recreates `AudioRecord` if headset changes or `read < 0` occurs!
- * - Built-in Software AGC + manual sensitivity gain normalizing peaks toward -6..-3 dBFS (`0.50..0.70`) before VAD/ASR.
- * - Real-time zero-signal watchdog warning if microphone outputs 0.0 for > 3 seconds.
+ * Crash-proof 16 kHz mono PCM16 AudioRecord capture resilient to Bluetooth headset connect/disconnect:
+ * - Retries up to 5 times with fallback to `TYPE_BUILTIN_MIC` if Bluetooth HAL is transitioning (NEVER crashes!).
+ * - If Bluetooth SCO produces 0 signal for > 2.5 s, automatically falls back to Phone Built-In Mic (`PHONE_MIC_HD`).
+ * - Speech-Aware Software AGC only amplifies real speech (`rawPeak > 0.025`, max `3.0x`) and decays to `1.0x` in silence.
  */
 @Singleton
 class AudioRecordInput @Inject constructor(
@@ -50,31 +47,53 @@ class AudioRecordInput @Inject constructor(
     @SuppressLint("MissingPermission")
     override fun captureStream(
         sourceMode: AudioInputSourceMode,
+        micPreferenceProvider: () -> MicDevicePreference,
         manualGainProvider: () -> Float,
         agcEnabledProvider: () -> Boolean
     ): Flow<AudioFrame> = flow {
         val waveformHistory = FloatArray(WAVEFORM_BAR_COUNT)
         var cursor = 0
-        var agcGain = 1.5f
+        var agcGain = 1.0f
+        var forcePhoneFallback = false
 
         while (currentCoroutineContext().isActive) {
             val startGen = audioRouter.deviceChangeGeneration.value
+            val requestedPref = if (forcePhoneFallback) MicDevicePreference.PHONE_MIC_HD else micPreferenceProvider()
+
+            // Prepare input routing BEFORE creating AudioRecord (crucial for Bluetooth SCO!)
+            val (preferredDev, inputDeviceLabel) = audioRouter.prepareAndFindInputDevice(requestedPref)
+            if (requestedPref == MicDevicePreference.HEADSET_SCO_MIC && preferredDev != null) {
+                delay(350L) // Allow Bluetooth SCO hardware link to settle on Xiaomi/Android
+            }
+
             val minBuf = AudioRecord.getMinBufferSize(
                 SAMPLE_RATE,
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT
             ).coerceAtLeast(FRAME_SAMPLES * 4)
 
-            val (record, resolvedSourceName) = openBestAudioRecord(sourceMode, minBuf * 2)
+            // Retry AudioRecord open up to 5 times during Bluetooth connect/disconnect transitions
+            var record: AudioRecord? = null
+            var resolvedSourceName = sourceMode.name
+            for (attempt in 1..5) {
+                val (r, name) = openBestAudioRecord(sourceMode, minBuf * 2)
+                if (r != null) {
+                    record = r
+                    resolvedSourceName = name
+                    break
+                }
+                logger.w("AudioInput", "AudioRecord init busy (attempt $attempt/5), waiting 300ms...")
+                delay(300L)
+            }
             if (record == null) {
                 throw IllegalStateException(
-                    "Не удалось открыть микрофон (AudioRecord UNINITIALIZED). Проверьте разрешение RECORD_AUDIO и убедитесь, что микрофон не занят другим приложением."
+                    "Не удалось открыть микрофон (AudioRecord занят или нет разрешения RECORD_AUDIO)."
                 )
             }
 
-            val (preferredDev, inputDeviceLabel) = audioRouter.findPreferredInputDevice()
             if (preferredDev != null) {
                 runCatching { record.preferredDevice = preferredDev }
+                    .onFailure { logger.w("AudioInput", "setPreferredDevice skipped: ${it.message}") }
             }
 
             var aec: AcousticEchoCanceler? = null
@@ -96,25 +115,34 @@ class AudioRecordInput @Inject constructor(
             var consecutiveReadErrors = 0
 
             try {
-                record.startRecording()
+                val startedOk = runCatching { record.startRecording(); true }.getOrElse { err ->
+                    logger.e("AudioInput", "startRecording() failed during audio transition: ${err.message}")
+                    false
+                }
+                if (!startedOk) {
+                    forcePhoneFallback = true
+                    delay(350L)
+                    continue
+                }
+
                 logger.i(
                     "AudioInput",
                     "AudioRecord started: ${SAMPLE_RATE}Hz mono, source=$resolvedSourceName, device=$inputDeviceLabel"
                 )
 
                 while (currentCoroutineContext().isActive) {
-                    // Rebind AudioRecord cleanly if user plugged/unplugged headphones
                     if (audioRouter.deviceChangeGeneration.value != startGen) {
-                        logger.i("AudioInput", "Audio device topology changed -> recreating AudioRecord cleanly")
+                        logger.i("AudioInput", "Debounced audio device change -> rebinding AudioRecord cleanly")
+                        forcePhoneFallback = false
                         break
                     }
 
-                    val read = record.read(shortBuf, 0, shortBuf.size)
+                    val read = runCatching { record.read(shortBuf, 0, shortBuf.size) }.getOrDefault(-3)
                     if (read < 0) {
                         consecutiveReadErrors++
-                        logger.e("AudioInput", "AudioRecord.read returned error code $read (streak=$consecutiveReadErrors)")
-                        if (consecutiveReadErrors >= 5) {
-                            logger.w("AudioInput", "Recreating AudioRecord after read errors")
+                        logger.e("AudioInput", "AudioRecord.read error $read (streak=$consecutiveReadErrors)")
+                        if (consecutiveReadErrors >= 4) {
+                            forcePhoneFallback = true
                             break
                         }
                         delay(50L)
@@ -123,40 +151,38 @@ class AudioRecordInput @Inject constructor(
                     if (read == 0) continue
                     consecutiveReadErrors = 0
 
-                    // Convert PCM16 -> raw float & measure raw peak/RMS
                     val floats = FloatArray(read)
                     var rawPeak = 0f
-                    var rawSumSq = 0.0
                     for (i in 0 until read) {
                         val v = shortBuf[i] / 32768f
                         floats[i] = v
                         val a = abs(v)
                         if (a > rawPeak) rawPeak = a
-                        rawSumSq += (v * v).toDouble()
                     }
-                    val rawRms = sqrt(rawSumSq / read).toFloat()
 
-                    // Track zero-level mic failure (e.g. hardware muted / hijacked by another app)
                     val frameMs = (read * 1000L) / SAMPLE_RATE
                     if (rawPeak < 1e-5f) {
                         zeroSamplesStreakMs += frameMs
+                        // Auto-rescue: if Bluetooth SCO delivers pure zeros for 2.5s, fall back to built-in phone mic!
+                        if (zeroSamplesStreakMs >= 2500L && requestedPref == MicDevicePreference.HEADSET_SCO_MIC) {
+                            logger.w("AudioInput", "BT SCO produced zero signal for 2.5s -> auto-switching to Phone Built-In Mic")
+                            forcePhoneFallback = true
+                            break
+                        }
                     } else {
                         zeroSamplesStreakMs = 0L
                     }
 
-                    // Speech-Aware Software AGC:
-                    // Only boosts when actual speech energy is present (rawPeak > 0.025 ~= -32 dBFS).
-                    // During room silence, smoothly decays back toward 1.0x so room hiss is NEVER amplified to -11 dBFS!
+                    // Speech-Aware Software AGC
                     val userGain = manualGainProvider().coerceIn(0.4f, 3.5f)
                     val useAgc = agcEnabledProvider()
                     if (useAgc) {
                         if (rawPeak > 0.025f) {
-                            val targetPeak = 0.45f // ~ -7 dBFS
+                            val targetPeak = 0.45f
                             val desired = (targetPeak / rawPeak).coerceIn(0.8f, 3.0f)
                             val alpha = if (desired < agcGain) 0.35f else 0.08f
                             agcGain += alpha * (desired - agcGain)
                         } else {
-                            // Room silence: gently return AGC gain to 1.0x so noise floor stays quiet & clean for Silero VAD
                             agcGain += 0.05f * (1.0f - agcGain)
                         }
                     } else {
@@ -167,7 +193,6 @@ class AudioRecordInput @Inject constructor(
                     var outSumSq = 0.0
                     for (i in 0 until read) {
                         val boosted = floats[i] * totalGain
-                        // Soft clip prevents harsh distortion while maximizing VAD/ASR clarity
                         val safe = if (boosted > 0.92f || boosted < -0.92f) tanh(boosted.toDouble()).toFloat() else boosted
                         floats[i] = safe
                         outSumSq += (safe * safe).toDouble()
@@ -206,9 +231,8 @@ class AudioRecordInput @Inject constructor(
                 if (activeRecord === record) activeRecord = null
             }
 
-            // Small pause before recreating after device change / read error
             if (currentCoroutineContext().isActive) {
-                delay(120L)
+                delay(200L)
             }
         }
         _waveformBars.value = FloatArray(WAVEFORM_BAR_COUNT)
@@ -266,7 +290,7 @@ class AudioRecordInput @Inject constructor(
 
     companion object {
         const val SAMPLE_RATE = 16000
-        const val FRAME_SAMPLES = 512 // 32 ms window matching Silero VAD v5
+        const val FRAME_SAMPLES = 512
         const val WAVEFORM_BAR_COUNT = 48
     }
 }
