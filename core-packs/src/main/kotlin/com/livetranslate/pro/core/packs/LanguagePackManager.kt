@@ -106,15 +106,22 @@ class LanguagePackManager @Inject constructor(
                     var processedBytes = 0L
                     var unpackedCount = 0
 
-                    // Fast check: are all bundled packs already installed & valid?
+                    // Fast check: are all bundled packs already installed with matching version & valid SHA-256?
                     if (!forceRestore) {
                         val allAlreadyValid = index.packs.all { entry ->
                             val targetDir = getPackDir(entry.language, entry.packId)
                             val mf = File(targetDir, "manifest.json")
                             if (!mf.exists()) return@all false
-                            val m = runCatching { json.decodeFromString<LanguagePackManifest>(mf.readText()) }.getOrNull()
+                            val assetManifest = runCatching {
+                                val raw = context.assets.open("models/${entry.relativePackDir}/manifest.json").bufferedReader().use { it.readText() }
+                                json.decodeFromString<LanguagePackManifest>(raw)
+                            }.getOrNull() ?: return@all false
+                            val localManifest = runCatching { json.decodeFromString<LanguagePackManifest>(mf.readText()) }.getOrNull()
                                 ?: return@all false
-                            PackManifestValidator.verifyInstalledFiles(targetDir, m).isValid
+                            if (localManifest.version != assetManifest.version || localManifest.files.size != assetManifest.files.size) {
+                                return@all false
+                            }
+                            PackManifestValidator.verifyInstalledFiles(targetDir, assetManifest).isValid
                         }
                         if (allAlreadyValid) {
                             _extractionState.value = AssetExtractionState(
@@ -155,8 +162,13 @@ class LanguagePackManager @Inject constructor(
                             totalPackCount = index.packs.size
                         )
 
+                        val existingLocalManifest = runCatching {
+                            val mf = File(targetDir, "manifest.json")
+                            if (mf.exists()) json.decodeFromString<LanguagePackManifest>(mf.readText()) else null
+                        }.getOrNull()
                         val existingValid = !forceRestore &&
-                            File(targetDir, "manifest.json").exists() &&
+                            existingLocalManifest != null &&
+                            existingLocalManifest.version == manifest.version &&
                             PackManifestValidator.verifyInstalledFiles(targetDir, manifest).isValid
 
                         if (!existingValid) {
@@ -229,10 +241,19 @@ class LanguagePackManager @Inject constructor(
             }
         }
 
+    fun findSharedEspeakDataDir(): File? {
+        val packDir = findInstalledPackDir("tts_shared", PackComponentType.TTS, packIdHint = "espeak")
+        val direct = packDir?.let { File(it, "espeak-ng-data") }?.takeIf { it.exists() && it.isDirectory }
+        if (direct != null) return direct
+        // Fallback scan in case shared data sits directly under filesDir/models/tts_shared/
+        val fallback = File(modelsRootDir, "tts_shared/tts_shared_espeak_ng_data/espeak-ng-data")
+        return fallback.takeIf { it.exists() && it.isDirectory }
+    }
+
     fun getInstalledLanguages(): List<String> {
         val langs = linkedSetOf("ru", "en", "tr")
         modelsRootDir.listFiles()?.forEach { langDir ->
-            if (langDir.isDirectory && langDir.name != "vad" && langDir.listFiles()?.isNotEmpty() == true) {
+            if (langDir.isDirectory && langDir.name != "vad" && langDir.name != "tts_shared" && langDir.listFiles()?.isNotEmpty() == true) {
                 langs.add(langDir.name.lowercase())
             }
         }
@@ -505,7 +526,7 @@ class LanguagePackManager @Inject constructor(
 
     companion object {
         const val HOW_IT_WORKS_RU =
-            "Все базовые офлайн-модели (Silero VAD, Zipformer RU/EN, Whisper Base TR/LID, Marian OPUS-MT int8 и 2 русских голоса Piper VITS) вшиты прямо в APK и распаковываются на первом запуске с проверкой SHA-256. Интернет не требуется. Для добавления новых языков укажите HTTPS URL каталога или выберите локальный файл .zip/.ltp."
+            "Все базовые офлайн-модели (Silero VAD, Zipformer RU/EN, Whisper Base TR/LID, Marian OPUS-MT KV-cache int8 и 4 голоса Piper VITS для RU, EN и TR) вшиты прямо в APK и распаковываются на первом запуске с проверкой SHA-256. Интернет не требуется. Для добавления новых языков укажите HTTPS URL каталога или выберите локальный файл .zip/.ltp."
 
         fun builtInDefaultCatalog(): List<LanguagePackManifest> = listOf(
             LanguagePackManifest(
@@ -552,10 +573,10 @@ class LanguagePackManager @Inject constructor(
                 packId = "mt_en_ru_opus_marian_int8",
                 language = "en",
                 targetLanguage = "ru",
-                displayName = "Перевод EN → RU (OPUS-MT Marian int8)",
+                displayName = "Перевод EN → RU (OPUS-MT Marian KV int8)",
                 type = PackComponentType.MT,
-                version = "1.0.0",
-                engine = "marian-onnx-int8",
+                version = "2.2.0",
+                engine = "marian-onnx-int8-kv",
                 totalSizeBytes = 62_000_000L,
                 bundledInAssets = true
             ),
@@ -563,10 +584,10 @@ class LanguagePackManager @Inject constructor(
                 packId = "mt_ru_en_opus_marian_int8",
                 language = "ru",
                 targetLanguage = "en",
-                displayName = "Перевод RU → EN (OPUS-MT Marian int8)",
+                displayName = "Перевод RU → EN (OPUS-MT Marian KV int8)",
                 type = PackComponentType.MT,
-                version = "1.0.0",
-                engine = "marian-onnx-int8",
+                version = "2.2.0",
+                engine = "marian-onnx-int8-kv",
                 totalSizeBytes = 62_000_000L,
                 bundledInAssets = true
             ),
@@ -574,10 +595,10 @@ class LanguagePackManager @Inject constructor(
                 packId = "mt_tr_en_opus_marian_int8",
                 language = "tr",
                 targetLanguage = "en",
-                displayName = "Перевод TR → EN (мост TR→EN→RU)",
+                displayName = "Перевод TR → EN (мост TR→EN→RU, KV int8)",
                 type = PackComponentType.MT,
-                version = "1.0.0",
-                engine = "marian-onnx-int8",
+                version = "2.2.0",
+                engine = "marian-onnx-int8-kv",
                 totalSizeBytes = 58_000_000L,
                 bundledInAssets = true
             ),
@@ -585,11 +606,21 @@ class LanguagePackManager @Inject constructor(
                 packId = "mt_en_tr_opus_marian_int8",
                 language = "en",
                 targetLanguage = "tr",
-                displayName = "Перевод EN → TR (мост RU→EN→TR)",
+                displayName = "Перевод EN → TR (мост RU→EN→TR, KV int8)",
                 type = PackComponentType.MT,
-                version = "1.0.0",
-                engine = "marian-onnx-int8",
-                totalSizeBytes = 58_000_000L,
+                version = "2.2.0",
+                engine = "marian-onnx-int8-kv",
+                totalSizeBytes = 130_000_000L,
+                bundledInAssets = true
+            ),
+            LanguagePackManifest(
+                packId = "tts_shared_espeak_ng_data",
+                language = "tts_shared",
+                displayName = "Общий фонемайзер espeak-ng (RU / EN / TR)",
+                type = PackComponentType.TTS,
+                version = "2.2.0",
+                engine = "sherpa-onnx-espeak-ng-data",
+                totalSizeBytes = 16_000_000L,
                 bundledInAssets = true
             ),
             LanguagePackManifest(
@@ -597,9 +628,9 @@ class LanguagePackManager @Inject constructor(
                 language = "ru",
                 displayName = "Русский TTS — Ирина (Piper VITS int8)",
                 type = PackComponentType.TTS,
-                version = "1.0.0",
+                version = "2.2.0",
                 engine = "sherpa-onnx-piper-vits",
-                totalSizeBytes = 21_000_000L,
+                totalSizeBytes = 19_000_000L,
                 bundledInAssets = true
             ),
             LanguagePackManifest(
@@ -607,9 +638,29 @@ class LanguagePackManager @Inject constructor(
                 language = "ru",
                 displayName = "Русский TTS — Дмитрий (Piper VITS int8)",
                 type = PackComponentType.TTS,
-                version = "1.0.0",
+                version = "2.2.0",
                 engine = "sherpa-onnx-piper-vits",
-                totalSizeBytes = 21_000_000L,
+                totalSizeBytes = 19_000_000L,
+                bundledInAssets = true
+            ),
+            LanguagePackManifest(
+                packId = "tts_tr_piper_dfki_int8",
+                language = "tr",
+                displayName = "Турецкий TTS — DFKI (Piper VITS int8)",
+                type = PackComponentType.TTS,
+                version = "2.2.0",
+                engine = "sherpa-onnx-piper-vits",
+                totalSizeBytes = 19_000_000L,
+                bundledInAssets = true
+            ),
+            LanguagePackManifest(
+                packId = "tts_en_piper_lessac_int8",
+                language = "en",
+                displayName = "Английский TTS — Lessac (Piper VITS int8)",
+                type = PackComponentType.TTS,
+                version = "2.2.0",
+                engine = "sherpa-onnx-piper-vits",
+                totalSizeBytes = 19_000_000L,
                 bundledInAssets = true
             )
         )

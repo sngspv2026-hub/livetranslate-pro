@@ -26,6 +26,9 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
+import com.livetranslate.pro.core.audio.MicLoopbackResult
+import com.livetranslate.pro.core.audio.MicLoopbackTester
+import com.livetranslate.pro.core.common.datastore.AppSettingsStore
 import com.livetranslate.pro.core.common.logging.AppLogger
 import com.livetranslate.pro.core.designsystem.LtpColors
 import com.livetranslate.pro.core.pipeline.DeviceHardwareProfiler
@@ -34,6 +37,7 @@ import com.livetranslate.pro.core.pipeline.SelfTestRunner
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
@@ -42,6 +46,8 @@ class DiagnosticsViewModel @Inject constructor(
     private val pipeline: LiveTranslationPipeline,
     private val profiler: DeviceHardwareProfiler,
     private val selfTestRunner: SelfTestRunner,
+    private val micLoopbackTester: MicLoopbackTester,
+    private val settingsStore: AppSettingsStore,
     private val logger: AppLogger
 ) : ViewModel() {
 
@@ -52,8 +58,43 @@ class DiagnosticsViewModel @Inject constructor(
     private val _benchMessage = MutableStateFlow<String?>(null)
     val benchMessage = _benchMessage.asStateFlow()
 
+    private val _micTestRunning = MutableStateFlow(false)
+    val micTestRunning = _micTestRunning.asStateFlow()
+
+    private val _micTestStatus = MutableStateFlow("Запишет 3 секунды и сразу воспроизведёт — проверьте чистоту микрофона (Телефон HD vs BT SCO).")
+    val micTestStatus = _micTestStatus.asStateFlow()
+
+    private val _micTestResult = MutableStateFlow<MicLoopbackResult?>(null)
+    val micTestResult = _micTestResult.asStateFlow()
+
     fun runSelfTest() {
         viewModelScope.launch { selfTestRunner.runFullSelfTest() }
+    }
+
+    fun runMicLoopbackTest() {
+        if (_micTestRunning.value) return
+        viewModelScope.launch {
+            if (pipeline.state.value.isRunning) {
+                _micTestStatus.value = "Сначала остановите активный перевод на главном экране, чтобы освободить микрофон."
+                return@launch
+            }
+            _micTestRunning.value = true
+            _micTestResult.value = null
+            try {
+                val s = settingsStore.settingsFlow.first()
+                val res = micLoopbackTester.recordAndPlayback(
+                    sourceMode = s.inputSourceMode,
+                    micPreference = s.micDevicePreference,
+                    outputMode = s.outputMode,
+                    durationSeconds = 3.0f,
+                    onStatus = { msg -> _micTestStatus.value = msg }
+                )
+                _micTestResult.value = res
+                _micTestStatus.value = res.message
+            } finally {
+                _micTestRunning.value = false
+            }
+        }
     }
 
     fun runDeviceBenchmark() {
@@ -73,6 +114,9 @@ fun DiagnosticsScreen(viewModel: DiagnosticsViewModel = hiltViewModel()) {
     val logs by viewModel.logs.collectAsStateWithLifecycle()
     val report by viewModel.selfTestReport.collectAsStateWithLifecycle()
     val benchMsg by viewModel.benchMessage.collectAsStateWithLifecycle()
+    val micRunning by viewModel.micTestRunning.collectAsStateWithLifecycle()
+    val micStatus by viewModel.micTestStatus.collectAsStateWithLifecycle()
+    val micResult by viewModel.micTestResult.collectAsStateWithLifecycle()
 
     val m = state.metrics
     val p = state.deviceProfile
@@ -87,7 +131,48 @@ fun DiagnosticsScreen(viewModel: DiagnosticsViewModel = hiltViewModel()) {
             Text("Диагностика и самотест", style = MaterialTheme.typography.titleLarge)
         }
 
-        // 1. Self-Test Card (JNI + Models + Embedded WAV EN & TR -> ASR -> MT -> TTS)
+        // 1. 3-Second Mic Loopback Test Card (Phone HD vs Bluetooth SCO clarity check)
+        item {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            ) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Тест микрофона (3 сек)", style = MaterialTheme.typography.titleMedium, color = LtpColors.CyanAccent)
+                        Button(onClick = viewModel::runMicLoopbackTest, enabled = !micRunning) {
+                            Text(if (micRunning) "Идёт тест..." else "Запись 3 с")
+                        }
+                    }
+                    if (micRunning) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+                    Text(
+                        text = micStatus,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = when {
+                            micResult == null -> MaterialTheme.colorScheme.onSurfaceVariant
+                            micResult!!.success -> LtpColors.EmeraldOk
+                            else -> LtpColors.CrimsonAlert
+                        }
+                    )
+                    micResult?.let { r ->
+                        Text(
+                            text = "Устройство: ${r.inputDeviceLabel} • Источник: ${r.sourceLabel} • Пик: ${r.peakDbfs.toInt()} дБFS • RMS: ${r.rmsDbfs.toInt()} дБFS",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        }
+
+        // 2. Self-Test Card (JNI + Models + Embedded WAV EN & TR -> ASR -> MT -> Piper TTS RU/EN/TR + KV-Cache)
         item {
             Card(
                 modifier = Modifier.fillMaxWidth(),
@@ -140,7 +225,7 @@ fun DiagnosticsScreen(viewModel: DiagnosticsViewModel = hiltViewModel()) {
             }
         }
 
-        // 2. Stage Latencies & Live Audio Metrics
+        // 3. Stage Latencies & Live Audio Metrics
         item {
             Card(
                 modifier = Modifier.fillMaxWidth(),
@@ -164,7 +249,7 @@ fun DiagnosticsScreen(viewModel: DiagnosticsViewModel = hiltViewModel()) {
             }
         }
 
-        // 3. Hardware Profile & Thread Benchmark
+        // 4. Hardware Profile & Thread Benchmark
         item {
             Card(
                 modifier = Modifier.fillMaxWidth(),
@@ -187,7 +272,7 @@ fun DiagnosticsScreen(viewModel: DiagnosticsViewModel = hiltViewModel()) {
             }
         }
 
-        // 4. Logs header
+        // 5. Logs header
         item {
             Row(
                 modifier = Modifier.fillMaxWidth(),

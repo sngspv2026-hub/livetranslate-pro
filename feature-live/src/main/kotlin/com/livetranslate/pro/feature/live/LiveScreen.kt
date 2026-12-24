@@ -43,9 +43,12 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SpeakerPhone
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Thermostat
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenu
@@ -122,6 +125,9 @@ fun LiveScreen(
     var showTargetLangMenu by remember { mutableStateOf(false) }
     var showOutputMenu by remember { mutableStateOf(false) }
     var blackScreenDimmer by remember { mutableStateOf(false) }
+    var dialogMode by remember { mutableStateOf(false) }
+    var dialogUserLang by remember { mutableStateOf("ru") }
+    var dialogPartnerLang by remember { mutableStateOf("tr") }
     var glossaryQuickAddTarget by remember { mutableStateOf<SubtitleSegment?>(null) }
 
     val filteredSubtitles by remember(state.subtitles, searchQuery) {
@@ -160,6 +166,51 @@ fun LiveScreen(
                 .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            // Mode Switcher: Continuous Live Mode vs 1-on-1 Split-Screen Conversation Mode
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                FilterChip(
+                    selected = !dialogMode,
+                    onClick = { dialogMode = false },
+                    label = { Text("Постоянный", maxLines = 1) },
+                    modifier = Modifier.weight(1f)
+                )
+                FilterChip(
+                    selected = dialogMode,
+                    onClick = { dialogMode = true },
+                    label = { Text("Диалог 1-на-1", maxLines = 1) },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            if (dialogMode) {
+                SplitDialogView(
+                    state = state,
+                    userLang = dialogUserLang,
+                    partnerLang = dialogPartnerLang,
+                    availableLangs = viewModel.availableTargetLanguages(),
+                    onUserLangChange = { dialogUserLang = it },
+                    onPartnerLangChange = { dialogPartnerLang = it },
+                    onSwap = {
+                        val tmp = dialogUserLang
+                        dialogUserLang = dialogPartnerLang
+                        dialogPartnerLang = tmp
+                    },
+                    onSpeakTurn = { src, tgt ->
+                        viewModel.setDialogDirection(src, tgt)
+                        if (!state.isRunning) {
+                            onStartServiceRequested()
+                        }
+                    },
+                    onStop = onStopServiceRequested,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                )
+            } else {
             // 1. Top Instrument Telemetry Bar (Source -> Target + Audio Output)
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -495,6 +546,7 @@ fun LiveScreen(
                     }
                 }
             }
+            } // end else (!dialogMode)
         }
 
         // OLED Black-Screen Mode Overlay (dims brightness to 1% without Device Admin)
@@ -753,4 +805,206 @@ private fun phaseLabelRu(phase: PipelinePhase): String = when (phase) {
     PipelinePhase.SPEAKING -> "Озвучиваю перевод..."
     PipelinePhase.PAUSED -> "На паузе"
     PipelinePhase.ERROR -> "Требуется внимание"
+}
+
+/**
+ * 1-on-1 Face-to-Face Split-Screen Conversation View:
+ * - Top half is rotated 180 degrees via GPU `graphicsLayer` so the partner across the table reads right-side-up.
+ * - Bottom half is normal orientation for the user.
+ * - One tap switches active translation direction (`userLang -> partnerLang` or `partnerLang -> userLang`) and starts listening.
+ */
+@Composable
+private fun SplitDialogView(
+    state: com.livetranslate.pro.core.common.model.PipelineState,
+    userLang: String,
+    partnerLang: String,
+    availableLangs: List<String>,
+    onUserLangChange: (String) -> Unit,
+    onPartnerLangChange: (String) -> Unit,
+    onSwap: () -> Unit,
+    onSpeakTurn: (source: String, target: String) -> Unit,
+    onStop: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val latestForPartner = state.subtitles.firstOrNull { it.targetLanguage.equals(partnerLang, ignoreCase = true) }
+    val latestForUser = state.subtitles.firstOrNull { it.targetLanguage.equals(userLang, ignoreCase = true) }
+    val partnerSpeaking = state.isRunning && !state.isPaused &&
+        state.sourceLanguageSetting.equals(partnerLang, ignoreCase = true) &&
+        state.targetLanguage.equals(userLang, ignoreCase = true)
+    val userSpeaking = state.isRunning && !state.isPaused &&
+        state.sourceLanguageSetting.equals(userLang, ignoreCase = true) &&
+        state.targetLanguage.equals(partnerLang, ignoreCase = true)
+
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        // TOP HALF (Rotated 180 deg for Partner across the table)
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .graphicsLayer { rotationZ = 180f },
+            shape = RoundedCornerShape(18.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Собеседник (${partnerLang.uppercase()})",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = LtpColors.AmberAccent
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        availableLangs.forEach { code ->
+                            FilterChip(
+                                selected = partnerLang == code,
+                                onClick = { onPartnerLangChange(code) },
+                                label = { Text(code.uppercase(), maxLines = 1) }
+                            )
+                        }
+                    }
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = latestForPartner?.translatedText ?: "…",
+                        style = MaterialTheme.typography.headlineSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 4,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (latestForPartner != null) {
+                        Text(
+                            text = latestForPartner.sourceText,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                Button(
+                    onClick = { onSpeakTurn(partnerLang, userLang) },
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (partnerSpeaking) LtpColors.EmeraldOk else LtpColors.AmberAccent,
+                        contentColor = Color.Black
+                    )
+                ) {
+                    Icon(Icons.Default.Mic, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        if (partnerSpeaking) "Слушаю ${partnerLang.uppercase()} → ${userLang.uppercase()}..."
+                        else "Говорить (${partnerLang.uppercase()} → ${userLang.uppercase()})"
+                    )
+                }
+            }
+        }
+
+        // CENTER CONTROL STRIP (Swap + VAD/Latency + Stop)
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = MaterialTheme.colorScheme.surfaceVariant,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "${if (state.vadSpeechActive) "VAD: Речь" else "VAD: Тишина"} • ${state.metrics.totalMs} мс",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (state.vadSpeechActive) LtpColors.EmeraldOk else MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                IconButton(onClick = onSwap, modifier = Modifier.size(34.dp)) {
+                    Icon(Icons.Default.SwapHoriz, contentDescription = "Поменять языки", tint = LtpColors.CyanAccent)
+                }
+                TextButton(onClick = onStop, enabled = state.isRunning) {
+                    Text("Стоп", color = if (state.isRunning) LtpColors.CrimsonAlert else MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+
+        // BOTTOM HALF (Normal orientation for User)
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f),
+            shape = RoundedCornerShape(18.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Вы (${userLang.uppercase()})",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = LtpColors.CyanAccent
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        availableLangs.forEach { code ->
+                            FilterChip(
+                                selected = userLang == code,
+                                onClick = { onUserLangChange(code) },
+                                label = { Text(code.uppercase(), maxLines = 1) }
+                            )
+                        }
+                    }
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = latestForUser?.translatedText ?: "Нажмите кнопку ниже и говорите",
+                        style = MaterialTheme.typography.headlineSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 4,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (latestForUser != null) {
+                        Text(
+                            text = latestForUser.sourceText,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                Button(
+                    onClick = { onSpeakTurn(userLang, partnerLang) },
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (userSpeaking) LtpColors.EmeraldOk else LtpColors.CyanAccent,
+                        contentColor = Color.Black
+                    )
+                ) {
+                    Icon(Icons.Default.Mic, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        if (userSpeaking) "Слушаю ${userLang.uppercase()} → ${partnerLang.uppercase()}..."
+                        else "Говорить (${userLang.uppercase()} → ${partnerLang.uppercase()})"
+                    )
+                }
+            }
+        }
+    }
 }

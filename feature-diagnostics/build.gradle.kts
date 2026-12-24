@@ -21,6 +21,7 @@ android {
 dependencies {
     api(project(":core-common"))
     api(project(":core-designsystem"))
+    api(project(":core-audio"))
     api(project(":core-pipeline"))
     implementation(libs.androidx.lifecycle.runtime.compose)
     implementation(libs.androidx.hilt.navigation.compose)

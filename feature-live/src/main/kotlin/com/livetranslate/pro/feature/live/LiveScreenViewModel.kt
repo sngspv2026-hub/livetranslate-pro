@@ -46,6 +46,13 @@ class LiveScreenViewModel @Inject constructor(
 
     fun setSourceLanguage(code: String) = pipeline.setSourceLanguage(code)
     fun setTargetLanguage(code: String) = pipeline.setTargetLanguage(code)
+    fun setDialogDirection(sourceLang: String, targetLang: String) {
+        pipeline.setSourceLanguage(sourceLang)
+        pipeline.setTargetLanguage(targetLang)
+        if (pipeline.state.value.isRunning && pipeline.state.value.isPaused) {
+            pipeline.togglePause()
+        }
+    }
     fun setOutputMode(mode: AudioOutputMode) = pipeline.setOutputMode(mode)
     fun setVolumeGain(gain: Float) = pipeline.setVolumeGain(gain)
     fun togglePause() = pipeline.togglePause()

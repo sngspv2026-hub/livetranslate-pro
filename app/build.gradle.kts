@@ -14,8 +14,8 @@ android {
         applicationId = "com.livetranslate.pro"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "2.1.0"
+        versionCode = 5
+        versionName = "2.2.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
@@ -24,8 +24,10 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    // Models in assets/models/ are unpacked via assets.open() to filesDir/models/ (never openFd),
+    // so ZIP DEFLATE compression saves ~300 MB of APK download size while unpacked flash files stay full-speed mmap!
     androidResources {
-        noCompress += listOf("onnx", "bin", "ort", "wav", "spm")
+        noCompress += listOf("wav")
     }
 
     flavorDimensions += "network"

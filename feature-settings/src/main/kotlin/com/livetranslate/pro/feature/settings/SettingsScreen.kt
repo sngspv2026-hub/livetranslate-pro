@@ -78,7 +78,12 @@ fun SettingsScreen(
         Text("Настройки LiveTranslate Pro", style = MaterialTheme.typography.titleLarge)
 
         // 1. Voice & TTS
-        SectionCard("Озвучка перевода (Piper VITS / Офлайн TTS)") {
+        SectionCard("Озвучка перевода (Piper VITS: RU / TR / EN)") {
+            Text(
+                "Встроенные офлайн-голоса: RU (Ирина / Дмитрий), TR (DFKI), EN (Lessac) — выбираются автоматически под язык перевода.",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
             Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 viewModel.synthesizer.availableVoices.forEach { v ->
                     FilterChip(

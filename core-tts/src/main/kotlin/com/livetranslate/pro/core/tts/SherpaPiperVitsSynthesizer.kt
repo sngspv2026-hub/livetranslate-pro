@@ -28,6 +28,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.coroutines.resume
@@ -51,7 +52,7 @@ interface Synthesizer {
     val availableVoices: List<VoiceOption>
     val activeEngineName: String
     suspend fun warmUp(numThreads: Int): Long
-    suspend fun synthesizeDryRun(text: String, voiceId: String, speed: Float = 1.0f): TtsSynthesisResult
+    suspend fun synthesizeDryRun(text: String, voiceId: String, speed: Float = 1.0f, language: String = "ru"): TtsSynthesisResult
     suspend fun speak(
         text: String,
         language: String,
@@ -66,8 +67,13 @@ interface Synthesizer {
 }
 
 /**
- * Production Offline TTS Synthesizer using **sherpa-onnx v1.12.40 Piper/VITS** with full `espeak-ng-data`
- * Russian phonemization (2 embedded voices: Irina & Dmitri) + System Offline TTS fallback with timeout protection!
+ * Multi-Language Offline TTS Synthesizer using **sherpa-onnx v1.12.40 Piper/VITS** with shared `espeak-ng-data`:
+ * - Built-in offline neural voices for ALL 3 languages:
+ *   - RU: Ирина (`ru_irina`) & Дмитрий (`ru_dmitri`)
+ *   - TR: DFKI (`tr_dfki`)
+ *   - EN: Lessac (`en_lessac`)
+ * - Caches loaded `OfflineTts` engines per pack directory so switching RU <-> TR <-> EN in Dialog mode is instant.
+ * - Falls back cleanly to Android System Offline TTS with a 9 s timeout guard for any sideloaded extra language.
  */
 @Singleton
 class SherpaPiperVitsSynthesizer @Inject constructor(
@@ -80,12 +86,13 @@ class SherpaPiperVitsSynthesizer @Inject constructor(
 ) : Synthesizer {
 
     override val availableVoices: List<VoiceOption> = listOf(
-        VoiceOption("ru_irina", "Ирина (Piper VITS int8)", packIdHint = "irina", speakerId = 0),
-        VoiceOption("ru_dmitri", "Дмитрий (Piper VITS int8)", packIdHint = "dmitri", speakerId = 0)
+        VoiceOption("ru_irina", "Ирина — RU (Piper VITS int8)", packIdHint = "irina", speakerId = 0, language = "ru"),
+        VoiceOption("ru_dmitri", "Дмитрий — RU (Piper VITS int8)", packIdHint = "dmitri", speakerId = 0, language = "ru"),
+        VoiceOption("tr_dfki", "DFKI — TR (Piper VITS int8)", packIdHint = "dfki", speakerId = 0, language = "tr"),
+        VoiceOption("en_lessac", "Lessac — EN (Piper VITS int8)", packIdHint = "lessac", speakerId = 0, language = "en")
     )
 
-    private var piperTts: OfflineTts? = null
-    private var loadedPackDir: String? = null
+    private val piperCache = ConcurrentHashMap<String, OfflineTts>()
     private var systemTts: TextToSpeech? = null
 
     @Volatile
@@ -93,48 +100,52 @@ class SherpaPiperVitsSynthesizer @Inject constructor(
     private var activeThreads: Int = 2
 
     override val activeEngineName: String
-        get() = if (piperTts != null) "sherpa-onnx Piper/VITS int8" else "Android System Offline TTS"
+        get() = if (piperCache.isNotEmpty()) "sherpa-onnx Piper/VITS int8 (RU/EN/TR)" else "Android System Offline TTS"
 
     override suspend fun warmUp(numThreads: Int): Long = withContext(Dispatchers.IO) {
         activeThreads = numThreads.coerceIn(1, 4)
         val t0 = System.nanoTime()
-        ensurePiperLoaded("ru", "irina")
+        val ru = ensurePiperLoaded("ru", "irina")
         ensureSystemTtsInitialized("ru")
         runCatching {
-            piperTts?.generate(text = "ок", sid = 0, speed = 1.0f)
+            ru?.generate(text = "ок", sid = 0, speed = 1.0f)
         }
         val elapsed = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
         logger.i("SherpaTTS", "TTS warm-up completed in ${elapsed}ms ($activeEngineName)")
         elapsed
     }
 
-    override suspend fun synthesizeDryRun(text: String, voiceId: String, speed: Float): TtsSynthesisResult =
-        withContext(Dispatchers.IO) {
-            val t0 = System.nanoTime()
-            val voice = availableVoices.firstOrNull { it.id == voiceId } ?: availableVoices.first()
-            val piper = ensurePiperLoaded("ru", voice.packIdHint)
-                ?: return@withContext TtsSynthesisResult(
-                    synthesisMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L),
-                    engineName = activeEngineName,
-                    errorMessage = "Модель Piper VITS (${voice.displayName}) не загружена."
-                )
-            return@withContext runCatching {
-                val audio = piper.generate(text = text, sid = voice.speakerId, speed = speed.coerceIn(0.6f, 1.8f))
-                val ms = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
-                TtsSynthesisResult(
-                    synthesisMs = ms,
-                    engineName = "sherpa-onnx Piper/VITS (${voice.packIdHint})",
-                    generatedSamplesCount = audio.samples.size,
-                    errorMessage = if (audio.samples.isEmpty()) "Piper VITS вернул пустой PCM-буфер" else null
-                )
-            }.getOrElse { err ->
-                TtsSynthesisResult(
-                    synthesisMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L),
-                    engineName = activeEngineName,
-                    errorMessage = "Ошибка синтеза Piper VITS: ${err.message}"
-                )
-            }
+    override suspend fun synthesizeDryRun(
+        text: String,
+        voiceId: String,
+        speed: Float,
+        language: String
+    ): TtsSynthesisResult = withContext(Dispatchers.IO) {
+        val t0 = System.nanoTime()
+        val voice = resolveVoiceForLanguage(language, voiceId)
+        val piper = ensurePiperLoaded(voice.language, voice.packIdHint)
+            ?: return@withContext TtsSynthesisResult(
+                synthesisMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L),
+                engineName = activeEngineName,
+                errorMessage = "Модель Piper VITS (${voice.displayName}) не загружена."
+            )
+        return@withContext runCatching {
+            val audio = piper.generate(text = text, sid = voice.speakerId, speed = speed.coerceIn(0.6f, 1.8f))
+            val ms = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
+            TtsSynthesisResult(
+                synthesisMs = ms,
+                engineName = "sherpa-onnx Piper/VITS (${voice.language}:${voice.packIdHint})",
+                generatedSamplesCount = audio.samples.size,
+                errorMessage = if (audio.samples.isEmpty()) "Piper VITS вернул пустой PCM-буфер" else null
+            )
+        }.getOrElse { err ->
+            TtsSynthesisResult(
+                synthesisMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L),
+                engineName = activeEngineName,
+                errorMessage = "Ошибка синтеза Piper VITS: ${err.message}"
+            )
         }
+    }
 
     override suspend fun speak(
         text: String,
@@ -149,17 +160,18 @@ class SherpaPiperVitsSynthesizer @Inject constructor(
         if (cleaned.isEmpty()) return@withContext TtsSynthesisResult(0L, activeEngineName)
 
         val t0 = System.nanoTime()
-        val voice = availableVoices.firstOrNull { it.id == voiceId } ?: availableVoices.first()
+        val lang = language.lowercase()
+        val voice = resolveVoiceForLanguage(lang, voiceId)
         val clampedSpeed = speed.coerceIn(0.6f, 1.8f)
         val clampedPitch = pitch.coerceIn(0.75f, 1.35f)
 
-        val piper = ensurePiperLoaded(language, voice.packIdHint)
+        val piper = ensurePiperLoaded(lang, voice.packIdHint)
         if (piper != null) {
             val generated = runCatching {
                 val sid = voice.speakerId.coerceIn(0, (piper.numSpeakers() - 1).coerceAtLeast(0))
                 piper.generate(text = cleaned, sid = sid, speed = clampedSpeed)
             }.onFailure { err ->
-                logger.e("SherpaTTS", "Piper generate failed, falling back to system TTS", err)
+                logger.e("SherpaTTS", "Piper generate failed ($lang), falling back to system TTS", err)
             }.getOrNull()
 
             if (generated != null && generated.samples.isNotEmpty()) {
@@ -171,15 +183,19 @@ class SherpaPiperVitsSynthesizer @Inject constructor(
                     volumeGain = volumeGain,
                     outputMode = outputMode
                 )
-                return@withContext TtsSynthesisResult(synthMs, "sherpa-onnx Piper/VITS (${voice.packIdHint})", generated.samples.size)
+                return@withContext TtsSynthesisResult(
+                    synthMs,
+                    "sherpa-onnx Piper/VITS ($lang:${voice.packIdHint})",
+                    generated.samples.size
+                )
             }
         }
 
         // Fallback: Android System Offline TTS with hard 9-second timeout so EchoGuard never sticks!
-        ensureSystemTtsInitialized(language)
+        ensureSystemTtsInitialized(lang)
         val synthMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
-        speakViaSystemTts(cleaned, language, clampedSpeed, clampedPitch, volumeGain, outputMode)
-        TtsSynthesisResult(synthMs, "Android System Offline TTS")
+        speakViaSystemTts(cleaned, lang, clampedSpeed, clampedPitch, volumeGain, outputMode)
+        TtsSynthesisResult(synthMs, "Android System Offline TTS ($lang)")
     }
 
     override fun stop() {
@@ -190,24 +206,45 @@ class SherpaPiperVitsSynthesizer @Inject constructor(
 
     override fun release() {
         stop()
-        runCatching { piperTts?.release() }
-        piperTts = null
-        loadedPackDir = null
+        for ((_, engine) in piperCache) {
+            runCatching { engine.release() }
+        }
+        piperCache.clear()
         runCatching { systemTts?.shutdown() }
         systemTts = null
         systemTtsReady = false
     }
 
+    private fun resolveVoiceForLanguage(language: String, requestedVoiceId: String): VoiceOption {
+        val lang = language.lowercase()
+        val requested = availableVoices.firstOrNull { it.id == requestedVoiceId }
+        if (requested != null && requested.language.equals(lang, ignoreCase = true)) {
+            return requested
+        }
+        return availableVoices.firstOrNull { it.language.equals(lang, ignoreCase = true) }
+            ?: VoiceOption("${lang}_auto", lang.uppercase(), packIdHint = "", speakerId = 0, language = lang)
+    }
+
     private fun ensurePiperLoaded(language: String, packIdHint: String): OfflineTts? {
         val dir = packManager.findInstalledPackDir(language, PackComponentType.TTS, packIdHint = packIdHint) ?: return null
-        if (loadedPackDir == dir.absolutePath && piperTts != null) return piperTts
+        val key = dir.absolutePath
+        piperCache[key]?.let { return it }
+
         val onnx = dir.listFiles()?.firstOrNull { it.isFile && it.name.endsWith(".onnx") } ?: return null
         val tokens = File(dir, "tokens.txt").takeIf { it.exists() } ?: return null
         val lexicon = File(dir, "lexicon.txt").takeIf { it.exists() }?.absolutePath.orEmpty()
-        val espeakDir = File(dir, "espeak-ng-data").takeIf { it.exists() && it.isDirectory }?.absolutePath.orEmpty()
+        // Support both per-pack espeak-ng-data (legacy/sideload) and deduplicated shared espeak-ng-data (v2.2.0+)
+        val espeakDir = File(dir, "espeak-ng-data").takeIf { it.exists() && it.isDirectory }?.absolutePath
+            ?: packManager.findSharedEspeakDataDir()?.absolutePath.orEmpty()
 
         return runCatching {
-            piperTts?.release()
+            // Keep at most 3 Piper engines resident in RAM (~60 MB total) to stay well within 6 GB RAM budget
+            if (piperCache.size >= 3) {
+                val oldestKey = piperCache.keys.firstOrNull()
+                if (oldestKey != null) {
+                    runCatching { piperCache.remove(oldestKey)?.release() }
+                }
+            }
             val cfg = OfflineTtsConfig(
                 model = OfflineTtsModelConfig(
                     vits = OfflineTtsVitsModelConfig(
@@ -223,8 +260,7 @@ class SherpaPiperVitsSynthesizer @Inject constructor(
                 maxNumSentences = 2
             )
             val created = OfflineTts(assetManager = null, config = cfg)
-            piperTts = created
-            loadedPackDir = dir.absolutePath
+            piperCache[key] = created
             logger.i("SherpaTTS", "Loaded Piper VITS (${dir.name}, espeak=${espeakDir.isNotBlank()}, sr=${created.sampleRate()})")
             created
         }.onFailure { err ->
@@ -294,7 +330,6 @@ class SherpaPiperVitsSynthesizer @Inject constructor(
         }
 
         try {
-            // Hard 9-second timeout guarantees EchoGuard is ALWAYS released even if OEM TTS drops callback
             withTimeoutOrNull(9000L) {
                 suspendCancellableCoroutine<Unit> { cont ->
                     var finished = false

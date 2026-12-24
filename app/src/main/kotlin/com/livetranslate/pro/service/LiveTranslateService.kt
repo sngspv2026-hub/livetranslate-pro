@@ -10,9 +10,12 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.view.KeyEvent
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.livetranslate.pro.MainActivity
@@ -36,6 +39,10 @@ import javax.inject.Inject
  * - Types: `microphone | mediaPlayback` (Android 14/15 compliant; started while UI is visible).
  * - Holds a bounded `PARTIAL_WAKE_LOCK` (30 min window renewed every 20 min; NO WifiLock) so translation
  *   runs uninterrupted for hours with the screen turned off.
+ * - **Bluetooth Headset MediaSession Controls (`v2.2.0`)**:
+ *   - Single press Play/Pause / Headset Hook -> Pause / Resume translation without unlocking the phone!
+ *   - Next Track / Double press -> Repeat the last translated phrase directly into headphones!
+ *   - Stop button -> Stop service cleanly.
  * - Persistent notification with: Pause/Resume, Output Mode cycle, Volume cycle, Stop, and last translated phrase.
  * - Returns `START_STICKY` to restore an active session if the OS restarts the process.
  */
@@ -49,6 +56,8 @@ class LiveTranslateService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var wakeLockRenewalJob: Job? = null
     private var notificationObserverJob: Job? = null
+    private var mediaSession: MediaSession? = null
+    private var lastHeadsetHookMs: Long = 0L
 
     override fun onCreate() {
         super.onCreate()
@@ -66,7 +75,12 @@ class LiveTranslateService : Service() {
             }
             ACTION_TOGGLE_PAUSE -> {
                 pipeline.togglePause()
+                updateMediaSessionState(pipeline.state.value)
                 updateNotification(pipeline.state.value)
+                return START_STICKY
+            }
+            ACTION_REPEAT_LAST -> {
+                pipeline.repeatLastPhrase()
                 return START_STICKY
             }
             ACTION_CYCLE_OUTPUT -> {
@@ -101,6 +115,7 @@ class LiveTranslateService : Service() {
         }
 
         promoteToForeground(pipeline.state.value)
+        setupMediaSession()
         acquireRenewableWakeLock()
         observePipelineForNotification()
         pipeline.startPipeline()
@@ -111,8 +126,9 @@ class LiveTranslateService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
-        logger.i("LiveService", "onDestroy -> releasing wake lock and stopping pipeline")
+        logger.i("LiveService", "onDestroy -> releasing mediaSession, wake lock and stopping pipeline")
         notificationObserverJob?.cancel()
+        releaseMediaSession()
         releaseWakeLock()
         pipeline.stopPipeline()
         serviceScope.cancel()
@@ -122,9 +138,131 @@ class LiveTranslateService : Service() {
     private fun stopTranslationAndSelf() {
         notificationObserverJob?.cancel()
         pipeline.stopPipeline()
+        releaseMediaSession()
         releaseWakeLock()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun setupMediaSession() {
+        if (mediaSession != null) return
+        runCatching {
+            val session = MediaSession(this, "LiveTranslateProMediaSession").apply {
+                setFlags(
+                    MediaSession.FLAG_HANDLES_MEDIA_BUTTONS or
+                        MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS
+                )
+                setCallback(object : MediaSession.Callback() {
+                    override fun onPlay() {
+                        if (pipeline.state.value.isPaused) {
+                            logger.i("LiveService", "BT MediaSession: onPlay -> resume")
+                            pipeline.togglePause()
+                        }
+                    }
+
+                    override fun onPause() {
+                        if (!pipeline.state.value.isPaused) {
+                            logger.i("LiveService", "BT MediaSession: onPause -> pause")
+                            pipeline.togglePause()
+                        }
+                    }
+
+                    override fun onSkipToNext() {
+                        logger.i("LiveService", "BT MediaSession: onSkipToNext -> repeat last phrase")
+                        pipeline.repeatLastPhrase()
+                    }
+
+                    override fun onSkipToPrevious() {
+                        logger.i("LiveService", "BT MediaSession: onSkipToPrevious -> repeat last phrase")
+                        pipeline.repeatLastPhrase()
+                    }
+
+                    override fun onStop() {
+                        logger.i("LiveService", "BT MediaSession: onStop -> stop service")
+                        stopTranslationAndSelf()
+                    }
+
+                    override fun onMediaButtonEvent(mediaButtonIntent: Intent): Boolean {
+                        val event = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            mediaButtonIntent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
+                        } else {
+                            @Suppress("DEPRECATION")
+                            mediaButtonIntent.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
+                        } ?: return super.onMediaButtonEvent(mediaButtonIntent)
+
+                        if (event.action != KeyEvent.ACTION_DOWN || event.repeatCount > 0) {
+                            return true
+                        }
+                        when (event.keyCode) {
+                            KeyEvent.KEYCODE_HEADSETHOOK,
+                            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+                                val now = System.currentTimeMillis()
+                                if (now - lastHeadsetHookMs in 50L..550L) {
+                                    // Double-tap headset button -> replay last phrase
+                                    lastHeadsetHookMs = 0L
+                                    logger.i("LiveService", "BT Headset double-tap -> repeat last phrase")
+                                    pipeline.repeatLastPhrase()
+                                } else {
+                                    lastHeadsetHookMs = now
+                                    logger.i("LiveService", "BT Headset single-tap -> toggle pause")
+                                    pipeline.togglePause()
+                                }
+                                return true
+                            }
+                            KeyEvent.KEYCODE_MEDIA_NEXT,
+                            KeyEvent.KEYCODE_MEDIA_PREVIOUS -> {
+                                logger.i("LiveService", "BT Headset next/prev -> repeat last phrase")
+                                pipeline.repeatLastPhrase()
+                                return true
+                            }
+                            KeyEvent.KEYCODE_MEDIA_STOP -> {
+                                stopTranslationAndSelf()
+                                return true
+                            }
+                        }
+                        return super.onMediaButtonEvent(mediaButtonIntent)
+                    }
+                })
+                isActive = true
+            }
+            mediaSession = session
+            updateMediaSessionState(pipeline.state.value)
+            logger.i("LiveService", "Bluetooth MediaSession active (Play/Pause + Double-Tap Repeat)")
+        }.onFailure { err ->
+            logger.w("LiveService", "MediaSession init non-fatal error: ${err.message}")
+        }
+    }
+
+    private fun updateMediaSessionState(state: PipelineState) {
+        val session = mediaSession ?: return
+        runCatching {
+            val pbState = when {
+                !state.isRunning -> PlaybackState.STATE_STOPPED
+                state.isPaused -> PlaybackState.STATE_PAUSED
+                else -> PlaybackState.STATE_PLAYING
+            }
+            val actions = PlaybackState.ACTION_PLAY or
+                PlaybackState.ACTION_PAUSE or
+                PlaybackState.ACTION_PLAY_PAUSE or
+                PlaybackState.ACTION_SKIP_TO_NEXT or
+                PlaybackState.ACTION_SKIP_TO_PREVIOUS or
+                PlaybackState.ACTION_STOP
+            session.setPlaybackState(
+                PlaybackState.Builder()
+                    .setActions(actions)
+                    .setState(pbState, PlaybackState.PLAYBACK_POSITION_UNKNOWN, 1.0f)
+                    .build()
+            )
+        }
+    }
+
+    private fun releaseMediaSession() {
+        runCatching {
+            mediaSession?.isActive = false
+            mediaSession?.release()
+        }
+        mediaSession = null
     }
 
     private fun promoteToForeground(state: PipelineState) {
@@ -151,6 +289,7 @@ class LiveTranslateService : Service() {
         notificationObserverJob = serviceScope.launch {
             pipeline.state.collect { state ->
                 if (state.isRunning) {
+                    updateMediaSessionState(state)
                     updateNotification(state)
                 }
             }
@@ -213,7 +352,7 @@ class LiveTranslateService : Service() {
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentTitle(if (state.isPaused) "LiveTranslate Pro — Пауза" else "LiveTranslate Pro — Офлайн ($outLabel)")
             .setContentText(bodyText)
-            .setStyle(NotificationCompat.BigTextStyle().bigText("$bodyText\n[$volLabel | ${state.metrics.totalMs} мс]"))
+            .setStyle(NotificationCompat.BigTextStyle().bigText("$bodyText\n[$volLabel | ${state.metrics.totalMs} мс | BT кнопка: Пауза / 2× Повтор]"))
             .setContentIntent(openAppIntent)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -236,13 +375,13 @@ class LiveTranslateService : Service() {
 
     private fun createChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
             val ch = NotificationChannel(
                 CHANNEL_ID,
                 "Офлайн-переводчик (постоянный режим)",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Управляет непрерывным офлайн-переводом при выключенном экране"
+                description = "Управляет непрерывным офлайн-переводом при выключенном экране и кнопками Bluetooth-гарнитуры"
                 setShowBadge(false)
             }
             nm.createNotificationChannel(ch)
@@ -255,10 +394,11 @@ class LiveTranslateService : Service() {
         const val ACTION_START = "com.livetranslate.pro.action.START"
         const val ACTION_STOP = "com.livetranslate.pro.action.STOP"
         const val ACTION_TOGGLE_PAUSE = "com.livetranslate.pro.action.TOGGLE_PAUSE"
+        const val ACTION_REPEAT_LAST = "com.livetranslate.pro.action.REPEAT_LAST"
         const val ACTION_CYCLE_OUTPUT = "com.livetranslate.pro.action.CYCLE_OUTPUT"
         const val ACTION_CYCLE_VOLUME = "com.livetranslate.pro.action.CYCLE_VOLUME"
 
-        private const val WAKELOCK_TIMEOUT_MS = 30L * 60L * 1000L // 30 minutes
-        private const val WAKELOCK_RENEW_INTERVAL_MS = 20L * 60L * 1000L // Renew every 20 minutes
+        private const val WAKELOCK_TIMEOUT_MS = 30L * 60L * 1000L
+        private const val WAKELOCK_RENEW_INTERVAL_MS = 20L * 60L * 1000L
     }
 }

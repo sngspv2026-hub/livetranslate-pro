@@ -46,14 +46,14 @@ jobs:
           gh release download v1.12.40 -R k2-fsa/sherpa-onnx -p "sherpa-onnx-static-link-onnxruntime-1.12.40.aar" -O local-repo/com/k2fsa/sherpa-onnx/1.12.40/sherpa-onnx-1.12.40.aar
           ls -lh local-repo/com/k2fsa/sherpa-onnx/1.12.40/sherpa-onnx-1.12.40.aar
 
-      - name: Cache bundled offline models (VAD + ASR + Marian int8 + Piper VITS + WAVs)
+      - name: Cache bundled offline models (VAD + ASR + Marian KV int8 + 4 Piper VITS + WAVs)
         id: cache-models
         uses: actions/cache@v4
         with:
           path: |
             app/src/main/assets/models
             app/src/main/assets/selftest
-          key: bundled-offline-models-v2-${{ hashFiles('tools/fetch_models.py') }}
+          key: bundled-offline-models-v3-${{ hashFiles('tools/fetch_models.py') }}
 
       - name: Fetch, quantize (int8), smoke-test & bundle all offline models into APK assets
         if: steps.cache-models.outputs.cache-hit != 'true'
@@ -64,6 +64,7 @@ jobs:
           python3 -m pip install --quiet torch --index-url https://download.pytorch.org/whl/cpu
           python3 -m pip install --quiet transformers sentencepiece onnx onnxruntime
           python3 tools/fetch_models.py
+          python3 tools/sandbox_verify_v22.py
           rm -rf .model_cache ~/.cache/huggingface
           du -sh app/src/main/assets/models app/src/main/assets/selftest
           df -h
@@ -77,13 +78,13 @@ jobs:
       - name: Build Self-Contained Offline Release APKs (standard + offlineOnly)
         run: |
           ./gradlew :app:assembleStandardRelease :app:assembleOfflineOnlyRelease --no-daemon
-          cp app/build/outputs/apk/standard/release/app-standard-release.apk app/build/outputs/apk/standard/release/LiveTranslatePro-v2.1.0-offline-full.apk
+          cp app/build/outputs/apk/standard/release/app-standard-release.apk app/build/outputs/apk/standard/release/LiveTranslatePro-v2.2.0-offline-full.apk
 
       - name: Verify APK Signatures & offlineOnly Zero-INTERNET Manifest
         run: |
           APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
           AAPT2=$(find "$ANDROID_HOME/build-tools" -name aapt2 | sort -V | tail -n 1)
-          "$APKSIGNER" verify --verbose app/build/outputs/apk/standard/release/LiveTranslatePro-v2.1.0-offline-full.apk
+          "$APKSIGNER" verify --verbose app/build/outputs/apk/standard/release/LiveTranslatePro-v2.2.0-offline-full.apk
           "$APKSIGNER" verify --verbose app/build/outputs/apk/offlineOnly/release/app-offlineOnly-release.apk
           echo "--- Checking offlineOnly APK has NO INTERNET permission ---"
           if "$AAPT2" dump permissions app/build/outputs/apk/offlineOnly/release/app-offlineOnly-release.apk | grep -q "android.permission.INTERNET"; then
@@ -92,20 +93,20 @@ jobs:
           else
             echo "[PASS] offlineOnly APK verified 0 INTERNET permission!"
           fi
-          ls -lh app/build/outputs/apk/standard/release/LiveTranslatePro-v2.1.0-offline-full.apk app/build/outputs/apk/offlineOnly/release/app-offlineOnly-release.apk
+          ls -lh app/build/outputs/apk/standard/release/LiveTranslatePro-v2.2.0-offline-full.apk app/build/outputs/apk/offlineOnly/release/app-offlineOnly-release.apk
 
-      - name: Publish Direct Download GitHub Release (v2.1.0)
+      - name: Publish Direct Download GitHub Release (v2.2.0)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release delete v2.1.0 -y || true
-          gh release create v2.1.0 app/build/outputs/apk/standard/release/LiveTranslatePro-v2.1.0-offline-full.apk --title "LiveTranslate Pro v2.1.0 (Bluetooth Mic Crash Fix + 20/30 Numbers + Full 6-Pair Quality)" --notes "Fixes Bluetooth headset crash & silent mic (Phone Mic HD default + 600ms debounce + BT SCO auto-fallback), fixes 20/30 digit drop in Whisper filter + SpokenNumberConverter, adds Zipformer 450ms tail padding & sentence-by-sentence Marian decoding."
+          gh release delete v2.2.0 -y || true
+          gh release create v2.2.0 app/build/outputs/apk/standard/release/LiveTranslatePro-v2.2.0-offline-full.apk --title "LiveTranslate Pro v2.2.0 (KV-Cache 3x MT Speedup + Viterbi SPM + TR/EN Piper TTS + Dialog 1-on-1 + BT MediaSession)" --notes "All 6 major upgrades: Unified Single-File KV-Cache Marian ONNX (2.5-4x faster), exact SentencePiece Unigram Viterbi tokenizer, built-in offline Piper VITS voices for RU/TR/EN with shared espeak-ng-data, ~300 MB APK size reduction via DEFLATE compression, Bluetooth headset button controls (MediaSession Play/Pause + Double-Tap Repeat), 1-on-1 Split-Screen Dialog Mode, and 3-Second Mic Loopback Test in Diagnostics."
 
       - name: Upload Primary Self-Contained Offline APK
         uses: actions/upload-artifact@v4
         with:
           name: livetranslate-pro-full-apk
-          path: app/build/outputs/apk/standard/release/LiveTranslatePro-v2.1.0-offline-full.apk
+          path: app/build/outputs/apk/standard/release/LiveTranslatePro-v2.2.0-offline-full.apk
           retention-days: 30
 
       - name: Upload Air-Gapped offlineOnly APK

@@ -177,7 +177,7 @@ def push_all_changed_files(client: GitHubClient, owner: str) -> str:
         "POST",
         f"/repos/{owner}/{REPO_NAME}/git/commits",
         {
-            "message": "Build & test LiveTranslate Pro v1.0.0 (standard + offlineOnly)",
+            "message": "LiveTranslate Pro v2.2.0: KV-Cache MT + Viterbi SPM + TR/EN Piper TTS + APK DEFLATE + BT MediaSession + Dialog 1-on-1 + 3s Mic Test",
             "tree": new_tree["sha"],
             "parents": [base_commit_sha],
         },
@@ -286,7 +286,15 @@ def main() -> int:
                 if conc != "success":
                     print_failed_logs(client, owner, run_id)
                     raise RuntimeError(f"Workflow run {run_id} failed: {conc}")
-                print(f"=== CI SUCCEEDED! Direct Release: https://github.com/{owner}/{REPO_NAME}/releases/tag/v2.1.0 ===")
+                # Print sandbox & APK size summary lines from the succeeded CI job log
+                jobs = client.request("GET", f"/repos/{owner}/{REPO_NAME}/actions/runs/{run_id}/jobs")
+                for job in jobs.get("jobs", []):
+                    raw = client.request("GET", f"/repos/{owner}/{REPO_NAME}/actions/jobs/{job['id']}/logs")
+                    if isinstance(raw, bytes):
+                        for line in raw.decode("utf-8", errors="ignore").splitlines():
+                            if any(k in line for k in ["[MT PARITY PASS]", "[MT KV-CACHE SMOKE PASS", "[PASS", "ALL ", "LiveTranslatePro-v2.2.0-offline-full.apk", "app-offlineOnly-release.apk"]):
+                                print("CI:", line[-220:])
+                print(f"=== CI SUCCEEDED! Direct Release: https://github.com/{owner}/{REPO_NAME}/releases/tag/v2.2.0 ===")
                 return 0
             time.sleep(15)
     monitor_and_download(client, owner, sha)

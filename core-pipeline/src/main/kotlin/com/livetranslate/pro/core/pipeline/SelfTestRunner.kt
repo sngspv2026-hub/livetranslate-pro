@@ -122,10 +122,28 @@ class SelfTestRunner @Inject constructor(
         synthesizer.warmUp(settings.threadCount.coerceAtMost(3))
 
         // 3. End-to-end EN WAV -> ASR -> MT (EN->RU + Glossary) -> Piper VITS RU TTS
-        steps.add(runWavPipelineTest("Тест EN (WAV → ASR → MT → TTS)", "selftest/test_en.wav", "en", settings.enabledGlossaryDomains, settings.ttsVoiceId))
+        steps.add(runWavPipelineTest("Тест EN (WAV → ASR → MT → TTS RU)", "selftest/test_en.wav", "en", settings.enabledGlossaryDomains, settings.ttsVoiceId))
 
         // 4. End-to-end TR WAV -> Whisper ASR/LID -> MT (TR->EN->RU + Glossary) -> Piper VITS RU TTS
-        steps.add(runWavPipelineTest("Тест TR (WAV → Whisper/LID → MT → TTS)", "selftest/test_tr.wav", "tr", settings.enabledGlossaryDomains, settings.ttsVoiceId))
+        steps.add(runWavPipelineTest("Тест TR (WAV → Whisper/LID → MT → TTS RU)", "selftest/test_tr.wav", "tr", settings.enabledGlossaryDomains, settings.ttsVoiceId))
+
+        // 5. Built-in Multi-Language Piper VITS TTS check (TR DFKI & EN Lessac with shared espeak-ng-data)
+        val tTtsMulti = System.nanoTime()
+        val trTts = synthesizer.synthesizeDryRun("Sondaj pompası basıncını kontrol edin.", voiceId = "tr_dfki", language = "tr")
+        val enTts = synthesizer.synthesizeDryRun("Check the drilling pump pressure.", voiceId = "en_lessac", language = "en")
+        val kvReady = marianOnnx.isPairKvCached("en", "ru")
+        steps.add(
+            SelfTestStepResult(
+                title = "Офлайн Piper TTS (TR + EN) и KV-кэш MT",
+                passed = trTts.errorMessage == null && trTts.generatedSamplesCount > 0 && enTts.errorMessage == null && enTts.generatedSamplesCount > 0,
+                latencyMs = ((System.nanoTime() - tTtsMulti) / 1_000_000L).coerceAtLeast(1L),
+                details = "TR Piper(${trTts.synthesisMs}мс, ${trTts.generatedSamplesCount} семплов) • " +
+                    "EN Piper(${enTts.synthesisMs}мс, ${enTts.generatedSamplesCount} семплов) • " +
+                    "MT KV-кэш: ${if (kvReady) "АКТИВЕН" else "legacy"}" +
+                    (trTts.errorMessage?.let { " | TR: $it" } ?: "") +
+                    (enTts.errorMessage?.let { " | EN: $it" } ?: "")
+            )
+        )
 
         val allPassed = steps.all { it.passed }
         val finalReport = SelfTestReport(
