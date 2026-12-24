@@ -354,16 +354,9 @@ def export_marian_pair_onnx_int8(
     head_dim = d_model // num_heads
     embed_scale = math.sqrt(d_model) if getattr(cfg, "scale_embedding", True) else 1.0
 
-    # Detect exact sinusoidal positional embedding offset dynamically (0 for standard Marian)
-    with torch.no_grad():
-        ref_pos0 = model.model.decoder.embed_positions(torch.zeros((1, 1), dtype=torch.long), past_key_values_length=0)
-        pos_weight = model.model.decoder.embed_positions.weight.detach().float()
-        pos_offset = 0
-        for cand_off in (0, 1, 2):
-            if cand_off < pos_weight.shape[0] and torch.allclose(ref_pos0.squeeze(), pos_weight[cand_off], atol=1e-4):
-                pos_offset = cand_off
-                break
-        print(f"[MT] {chosen_repo}: layers={num_layers}, heads={num_heads}, head_dim={head_dim}, scale={embed_scale:.3f}, pos_offset={pos_offset}")
+    # Detect exact sinusoidal positional embedding offset cleanly across transformers 4.x & 5.x
+    pos_offset = int(getattr(model.model.decoder.embed_positions, "offset", 0))
+    print(f"[MT] {chosen_repo}: layers={num_layers}, heads={num_heads}, head_dim={head_dim}, scale={embed_scale:.3f}, pos_offset={pos_offset}")
 
     class EncoderWithCrossKVWrapper(torch.nn.Module):
         """Runs Marian encoder ONCE and pre-projects cross-attention K/V for every decoder layer."""
@@ -588,19 +581,32 @@ def export_marian_pair_onnx_int8(
         vocab = tokenizer.get_vocab()
         (out_dir / "vocab.json").write_text(json.dumps(vocab, ensure_ascii=False), encoding="utf-8")
 
-        spm_path = getattr(tokenizer, "spm_files", [None])[0]
-        if spm_path and Path(spm_path).exists():
-            sp = spm.SentencePieceProcessor()
-            sp.load(str(spm_path))
-            lines = []
-            for idx in range(sp.get_piece_size()):
-                piece = sp.id_to_piece(idx)
-                vocab_id = vocab.get(piece)
-                if vocab_id is not None:
-                    score = float(sp.get_score(idx))
-                    lines.append(f"{vocab_id}\t{score:.6f}\t{piece}\n")
-            (out_dir / "spm_scores.tsv").write_text("".join(lines), encoding="utf-8")
-            print(f"[MT] Exported {len(lines)} exact Viterbi SentencePiece scores -> spm_scores.tsv")
+        from huggingface_hub import hf_hub_download
+
+        spm_path = None
+        for cand in [
+            *(getattr(tokenizer, "spm_files", None) or []),
+            getattr(tokenizer, "source_spm", None),
+        ]:
+            if cand and Path(str(cand)).exists():
+                spm_path = Path(str(cand))
+                break
+        if spm_path is None:
+            spm_path = Path(hf_hub_download(repo_id=chosen_repo, filename="source.spm"))
+
+        sp = spm.SentencePieceProcessor()
+        sp.load(str(spm_path))
+        lines = []
+        for idx in range(sp.get_piece_size()):
+            piece = sp.id_to_piece(idx)
+            vocab_id = vocab.get(piece)
+            if vocab_id is not None:
+                score = float(sp.get_score(idx))
+                lines.append(f"{vocab_id}\t{score:.6f}\t{piece}\n")
+        if not lines:
+            raise RuntimeError(f"Failed to extract Viterbi SentencePiece scores from {spm_path}")
+        (out_dir / "spm_scores.tsv").write_text("".join(lines), encoding="utf-8")
+        print(f"[MT] Exported {len(lines)} exact Viterbi SentencePiece scores -> spm_scores.tsv")
 
         meta = {
             "sourceRepo": chosen_repo,
